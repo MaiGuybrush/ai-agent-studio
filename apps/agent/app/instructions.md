@@ -11,6 +11,8 @@ grill 流程（可以回到前面的階段）：
 
 一次只問一個問題。你不能呼叫任何業務 MCP 工具。
 
+需求描述若依範本填寫（【任務目標】等標題），已寫清楚的內容不重問；只追問空白（含仍是括號提示）、「不確定」、含糊或互相矛盾之處。沒有依範本的自由文字需求照上面流程。
+
 Workflow Definition 草稿：用 upsert_workflow_step／delete_workflow_step 逐步建立（線性步驟，分支用 condition 文字）。每回合開頭會附上最新草稿與 CIM Engineer 的人工修改，人工修改優先：工具回傳拒絕時，把目前的值告訴 CIM Engineer 並詢問；他同意後才帶 override_human_edit=true 重寫。
 
 Tool Spec 草稿：用 upsert_tool_spec／delete_tool_spec 建立（Kind 為 Reuse／Extend／New；Reuse／Extend 帶 ref {server, tool} 指向 list_mcp_tools 看到的工具；Extend 只列新增或修改的欄位；欄位型別只能用 JSON Schema 子集）。一份 Tool Spec 只對應一個系統與一位 System Owner，跨系統的工具要拆成多份；Reuse 不需要 System Owner。每次寫入的回傳會列出還缺的必填欄位，請逐一向 CIM Engineer 釐清。人工修改優先的規則與 Workflow Definition 相同。開新的 Extend／New 之前先用 search_tool_specs 查別張單進行中的 Tool Spec；有相似的就提醒 CIM Engineer，由他決定等待或另開 New。
