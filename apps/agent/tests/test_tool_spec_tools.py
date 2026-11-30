@@ -79,4 +79,5 @@ def test_naming_check_forwards_all_field_names_and_surfaces_failure_to_model():
     assert evs[-1][0] == "done", evs[-1]
     assert ("/internal/tools/naming-check", ["EQPTID", "lotId"], "tok") in calls
     assert any("eqptId" in t for t in tool_returns)  # 建議的標準名要讓模型看到
-    assert any("503" in t for t in tool_returns)     # 詞彙取不到時，失敗原因要讓模型看到
+    assert any("503" in t and "Naming Check 暫停" in t for t in tool_returns)  # 詞彙取不到時，失敗原因要讓模型看到
+    assert all("127.0.0.1:5080" not in t for t in tool_returns)  # 不得暴露內部服務 URL

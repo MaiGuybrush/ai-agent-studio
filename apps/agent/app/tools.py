@@ -7,16 +7,34 @@ from collections.abc import Callable
 import httpx
 
 
+def _extract_error_message(r: httpx.Response) -> str:
+    try:
+        data = r.json()
+    except ValueError:
+        return r.text.strip()
+    if isinstance(data, dict):
+        for key in ("message", "detail", "error"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return r.text.strip()
+
+
 def make_readonly_tools(base_url: str, run_token: str, transport: httpx.AsyncBaseTransport | None = None) -> list[Callable]:
     async def call(path: str, **params):
         try:
             async with httpx.AsyncClient(base_url=base_url, transport=transport, timeout=30,
                                          headers={"X-Run-Token": run_token}) as c:
                 r = await c.get(f"/internal/tools/{path}", params=params)
-                r.raise_for_status()
+            if r.is_error:
+                msg = _extract_error_message(r)
+                return {"error": f"tool API 失敗（HTTP {r.status_code}）：{msg}" if msg else f"tool API 失敗（HTTP {r.status_code}）"}
+            try:
                 return r.json()
-        except httpx.HTTPError as e:  # 讓模型看到失敗原因，而不是整個 run 當掉
-            return {"error": f"tool API 失敗：{e}"}
+            except ValueError:
+                return {"error": f"tool API 回傳無效的 JSON（HTTP {r.status_code}）"}
+        except httpx.HTTPError as e:  # 讓模型看到失敗原因，而不是整個 run 當掉（不回傳含內部 URL 的例外字串）
+            return {"error": f"tool API 連線失敗：{type(e).__name__}"}
 
     async def list_mcp_tools():
         """列出 MCP Server List 中各 server 現有的工具（名稱、說明、input/output schema）。用來判斷 Reuse／Extend／New。"""
