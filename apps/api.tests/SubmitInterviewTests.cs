@@ -247,6 +247,50 @@ public class SubmitInterviewTests : IDisposable
     }
 
     [Fact]
+    public async Task Submit_succeeds_when_vocabulary_uses_array_empty_and_collection_expressions()
+    {
+        src.Text = """
+            class T {
+                static object[] E = [
+                    new GlossaryEntry("eqptId", "EqptId", "d", Array.Empty<string>()),
+                    new GlossaryEntry("lotId", "LotId", "d", []),
+                    new GlossaryEntry("status", "Status", "d", []),
+                    new GlossaryEntry("waferId", "WaferId", "d", ["WAFER_NO"]),
+                ];
+            }
+            """;
+        using var f = await Make();
+        await Upsert(Agent(f), "ts1", Spec(inputs: new
+        {
+            type = "object",
+            properties = new Dictionary<string, object>
+            {
+                ["eqptId"] = new { type = "string" },
+                ["lotId"] = new { type = "string" },
+                ["WAFER_NO"] = new { type = "string" },
+            }
+        }));
+
+        var draft = await TicketFactory.Json(await f.As("CIM1").GetAsync("/api/tickets/T-1/tool-spec-draft"));
+        var fields = draft.GetProperty("steps")[0].GetProperty("naming_check").GetProperty("fields");
+        Assert.Equal("pass", fields.GetProperty("inputs.eqptId").GetProperty("status").GetString());
+        Assert.Equal("pass", fields.GetProperty("inputs.lotId").GetProperty("status").GetString());
+        Assert.Equal("rename", fields.GetProperty("inputs.WAFER_NO").GetProperty("status").GetString());
+        Assert.Equal("waferId", fields.GetProperty("inputs.WAFER_NO").GetProperty("suggestion").GetString());
+
+        var preSubmit = await State(f);
+        Assert.Equal(["rename_reason"], Codes(preSubmit));
+        Assert.Equal(HttpStatusCode.Conflict, (await Submit(f.As("CIM1"))).StatusCode);
+
+        await Upsert(Agent(f), "ts1", Spec(inputs: new
+        {
+            type = "object",
+            properties = new { eqptId = new { type = "string" }, lotId = new { type = "string" }, waferId = new { type = "string" } }
+        }));
+        Assert.Equal(HttpStatusCode.OK, (await Submit(f.As("CIM1"))).StatusCode);
+    }
+
+    [Fact]
     public async Task After_submit_the_interview_input_is_disabled_and_resubmit_is_rejected()
     {
         using var f = await Make();
