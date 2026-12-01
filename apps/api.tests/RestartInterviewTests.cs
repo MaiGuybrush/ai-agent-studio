@@ -431,4 +431,160 @@ public class RestartInterviewTests : IDisposable
         Assert.Equal(2, specs["ts2"].GetProperty("revision").GetInt32());
         Assert.False(specs.ContainsKey("ts3"));
     }
+
+    [Fact]
+    public async Task Initial_blank_state_and_post_restart_blank_state_return_409_without_creating_records()
+    {
+        using var f = await Make();
+
+        // 1. 剛建單（無 Interview、草稿皆空、無人工修改標記）→ hasRestartableChanges=false，呼叫 restart 回 409
+        var initialConv = await f.Conversation("CIM1");
+        Assert.False(initialConv.GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.Conflict, (await Restart(f.As("CIM1"))).StatusCode);
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<StudioDb>();
+            Assert.Empty(db.Interviews.Where(x => x.TicketId == "T-1"));
+        }
+        Assert.DoesNotContain(f.Events(), e => e.Type == "RestartInterview");
+
+        // 2. 進行對話後執行第一次 Restart 成功
+        await Sse.Read(await f.Send("CIM1", "先聊一下"));
+        Assert.True((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+
+        int interviewsBefore;
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<StudioDb>();
+            interviewsBefore = db.Interviews.Count(x => x.TicketId == "T-1");
+        }
+        var restartEventsBefore = f.Events().Count(e => e.Type == "RestartInterview");
+
+        // 3. 剛重啟完（無對話、草稿皆空、無人工修改標記）→ hasRestartableChanges=false，再次呼叫 restart 回 409 且不新增紀錄
+        var afterRestartConv = await f.Conversation("CIM1");
+        Assert.False(afterRestartConv.GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.Conflict, (await Restart(f.As("CIM1"))).StatusCode);
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<StudioDb>();
+            Assert.Equal(interviewsBefore, db.Interviews.Count(x => x.TicketId == "T-1"));
+        }
+        Assert.Equal(restartEventsBefore, f.Events().Count(e => e.Type == "RestartInterview"));
+    }
+
+    [Fact]
+    public async Task Reopen_blank_state_and_post_restart_reopen_blank_state_return_409_without_creating_records()
+    {
+        using var f = await Make();
+
+        // 1. 首次訪談並送出
+        await Sse.Read(await f.Send("CIM1", "首次對話"));
+        await Agent(f).PutAsJsonAsync("/internal/tools/workflow-steps/s1", new { description = "查工單步驟", tool_spec = "ts1" });
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts1", Spec("查工單"));
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsync("/api/tickets/T-1/submit", null)).StatusCode);
+
+        // 2. Reopen 後讀取 tool-spec-draft（會寫入衍生欄位 naming_check），但未開始對話且未改動草稿
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsJsonAsync("/api/tickets/T-1/interview/reopen", new { reason = "補需求" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").GetAsync("/api/tickets/T-1/tool-spec-draft")).StatusCode);
+
+        int interviewsBefore;
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<StudioDb>();
+            interviewsBefore = db.Interviews.Count(x => x.TicketId == "T-1");
+        }
+        var restartEventsBefore = f.Events().Count(e => e.Type == "RestartInterview");
+
+        // 3. Reopen 空白初始狀態 → hasRestartableChanges=false，呼叫 restart 回 409 且不新增 Interview 或 TicketEvent
+        var reopenConv = await f.Conversation("CIM1");
+        Assert.False(reopenConv.GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.Conflict, (await Restart(f.As("CIM1"))).StatusCode);
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<StudioDb>();
+            Assert.Equal(interviewsBefore, db.Interviews.Count(x => x.TicketId == "T-1"));
+        }
+        Assert.Equal(restartEventsBefore, f.Events().Count(e => e.Type == "RestartInterview"));
+
+        // 4. 修改草稿後執行 Restart 成功，回到 Reopen 基準空白狀態；再次立即 Restart 應回 409 且不新增紀錄
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts1", new { purpose = "改過一次" });
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<StudioDb>();
+            interviewsBefore = db.Interviews.Count(x => x.TicketId == "T-1");
+        }
+        restartEventsBefore = f.Events().Count(e => e.Type == "RestartInterview");
+
+        Assert.False((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.Conflict, (await Restart(f.As("CIM1"))).StatusCode);
+
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<StudioDb>();
+            Assert.Equal(interviewsBefore, db.Interviews.Count(x => x.TicketId == "T-1"));
+        }
+        Assert.Equal(restartEventsBefore, f.Events().Count(e => e.Type == "RestartInterview"));
+    }
+
+    [Fact]
+    public async Task Restart_succeeds_whenever_messages_or_either_draft_or_human_edits_deviate_from_baseline()
+    {
+        using var f = await Make();
+
+        // A. 首次訪談：無對話，但修改 Workflow Definition 草稿 → 允許重啟
+        await Agent(f).PutAsJsonAsync("/internal/tools/workflow-steps/s1", new { description = "只有步驟" });
+        Assert.True((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+
+        // B. 首次訪談：無對話，但修改 Tool Spec 草稿 → 允許重啟
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts1", Spec("只有規格"));
+        Assert.True((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+
+        // C. 首次訪談：人工新增再刪除步驟（內容回到空，但留下 humanEdits 標記）→ 允許重啟並清除標記
+        var wf0 = await TicketFactory.Json(await f.As("CIM1").GetAsync("/api/tickets/T-1/workflow-draft"));
+        var wf1 = await TicketFactory.Json(await f.As("CIM1").PutAsJsonAsync("/api/tickets/T-1/workflow-draft", new
+        {
+            version = wf0.GetProperty("version").GetInt32(),
+            steps = new[] { new { id = "s1", description = "暫時新增" } },
+        }));
+        var wf2 = await TicketFactory.Json(await f.As("CIM1").PutAsJsonAsync("/api/tickets/T-1/workflow-draft", new
+        {
+            version = wf1.GetProperty("version").GetInt32(),
+            steps = Array.Empty<object>(),
+        }));
+        Assert.Empty(wf2.GetProperty("steps").EnumerateArray());
+        Assert.NotEmpty(wf2.GetProperty("humanEdits").EnumerateArray());
+        Assert.True((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+        var wfAfter = await TicketFactory.Json(await f.As("CIM1").GetAsync("/api/tickets/T-1/workflow-draft"));
+        Assert.Empty(wfAfter.GetProperty("humanEdits").EnumerateArray());
+
+        // 送出後 Reopen
+        await Agent(f).PutAsJsonAsync("/internal/tools/workflow-steps/s1", new { description = "原步驟", tool_spec = "ts1" });
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts1", Spec("原規格"));
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsync("/api/tickets/T-1/submit", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsJsonAsync("/api/tickets/T-1/interview/reopen", new { reason = "補規格" })).StatusCode);
+
+        // D. Reopen 後：無對話，僅修改 Workflow Definition → 允許重啟
+        await Agent(f).PutAsJsonAsync("/internal/tools/workflow-steps/s1", new { description = "改步驟" });
+        Assert.True((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+
+        // E. Reopen 後：無對話，僅修改 Tool Spec → 允許重啟
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts1", new { purpose = "改規格" });
+        Assert.True((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+
+        // F. Reopen 後：草稿未變，僅送出一則對話訊息 → 允許重啟
+        await Sse.Read(await f.Send("CIM1", "只有對話沒有改草稿"));
+        Assert.True((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+    }
 }

@@ -443,11 +443,20 @@ export class InterviewPageComponent {
   }
   readonly confirmingRestart = signal(false);
   readonly restarting = signal(false);
+  readonly hasRestartableChanges = signal(false);
   canRestartInterview(): boolean {
     return !!this.ticket()?.permissions.canRestartInterview;
   }
+  private hasRestartableState(): boolean {
+    return this.hasRestartableChanges()
+      || this.messages().length > 0
+      || this.dirty()
+      || this.specsDirty()
+      || (this.wf()?.humanEdits.length ?? 0) > 0
+      || (this.specDraft?.humanEdits.length ?? 0) > 0;
+  }
   restartDisabled(): boolean {
-    return this.running() || this.restarting();
+    return this.running() || this.restarting() || !this.hasRestartableState();
   }
   openRestartConfirm(): void {
     if (this.restartDisabled()) return;
@@ -459,23 +468,36 @@ export class InterviewPageComponent {
   }
   async confirmRestart(): Promise<void> {
     if (this.restarting()) return;
+    const hadLocalOnly = !this.hasRestartableChanges()
+      && this.messages().length === 0
+      && (this.wf()?.humanEdits.length ?? 0) === 0
+      && (this.specDraft?.humanEdits.length ?? 0) === 0
+      && (this.dirty() || this.specsDirty());
     this.restarting.set(true);
     try {
       await this.interview.restart(this.id);
       this.confirmingRestart.set(false);
-      this.clearLocalState();
-      const [t, c] = await Promise.all([this.tickets.get(this.id), this.interview.conversation(this.id)]);
-      this.ticket.set(t);
-      this.messages.set(c.messages);
-      this.reopenReason.set(c.reopenReason ?? null);
-      this.previous.set(c.previous ?? []);
-      await Promise.all([this.loadDraft(), this.loadSpecs(), this.refreshSubmission()]);
+      await this.reloadAfterRestart();
     } catch (e) {
       this.confirmingRestart.set(false);
-      this.error.set(errorMessage(e, '重新開始訪談失敗。'));
+      if (hadLocalOnly && (e as { status?: number }).status === 409) {
+        await this.reloadAfterRestart();
+      } else {
+        this.error.set(errorMessage(e, '重新開始訪談失敗。'));
+      }
     } finally {
       this.restarting.set(false);
     }
+  }
+  private async reloadAfterRestart(): Promise<void> {
+    this.clearLocalState();
+    const [t, c] = await Promise.all([this.tickets.get(this.id), this.interview.conversation(this.id)]);
+    this.ticket.set(t);
+    this.messages.set(c.messages);
+    this.reopenReason.set(c.reopenReason ?? null);
+    this.hasRestartableChanges.set(!!c.hasRestartableChanges);
+    this.previous.set(c.previous ?? []);
+    await Promise.all([this.loadDraft(), this.loadSpecs(), this.refreshSubmission()]);
   }
   private clearLocalState(): void {
     this.draft.set('');
@@ -624,6 +646,7 @@ export class InterviewPageComponent {
       this.ticket.set(t);
       this.messages.set(c.messages);
       this.reopenReason.set(c.reopenReason ?? null);
+      this.hasRestartableChanges.set(!!c.hasRestartableChanges);
       this.previous.set(c.previous ?? []);
       await Promise.all([this.loadDraft(), this.loadSpecs(), this.refreshSubmission()]);
       if (this.sub()?.submissions.length && !t.permissions.canChat) this.tab.set(2);
@@ -686,7 +709,9 @@ export class InterviewPageComponent {
     if (!ended) this.error.set('與伺服器的連線中斷，請重新整理。');
     try {
       void Promise.all([this.dirty() ? null : this.loadDraft(), this.specsDirty() ? null : this.loadSpecs()]);
-      this.messages.set((await this.interview.conversation(this.id)).messages);
+      const c = await this.interview.conversation(this.id);
+      this.messages.set(c.messages);
+      this.hasRestartableChanges.set(!!c.hasRestartableChanges);
     } catch { /* 保留畫面現況 */ }
     this.running.set(false);
   }
