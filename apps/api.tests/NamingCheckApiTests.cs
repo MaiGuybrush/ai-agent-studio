@@ -147,4 +147,25 @@ public class NamingCheckApiTests : IDisposable
         Assert.Contains("Tier1Vocabulary", d.GetProperty("vocabularyError").GetString());
         Assert.False(d.GetProperty("steps")[0].TryGetProperty("naming_check", out _));
     }
+
+    [Fact]
+    public async Task Naming_check_succeeds_when_vocabulary_uses_array_empty_and_collection_expressions()
+    {
+        src.Text = """
+            class T {
+                static object[] E = [
+                    new GlossaryEntry("eqptId", "EqptId", "d", Array.Empty<string>()),
+                    new GlossaryEntry("lotId", "LotId", "d", []),
+                    new GlossaryEntry("waferId", "WaferId", "d", ["WAFER_NO"]),
+                ];
+            }
+            """;
+        using var f = Make(); await f.Seed();
+        var res = await Agent(f).GetAsync("/internal/tools/naming-check?fields=eqptId&fields=lotId&fields=WAFER_NO");
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        var body = await TicketFactory.Json(res);
+        Assert.Equal(
+            ["eqptId:pass:", "lotId:pass:", "WAFER_NO:rename:waferId"],
+            body.GetProperty("results").EnumerateArray().Select(x => $"{x.GetProperty("field").GetString()}:{x.GetProperty("status").GetString()}:{(x.TryGetProperty("suggestion", out var sg) ? sg.GetString() : null)}").ToArray());
+    }
 }

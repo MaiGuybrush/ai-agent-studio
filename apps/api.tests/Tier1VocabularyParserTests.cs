@@ -28,6 +28,24 @@ public class Tier1VocabularyParserTests
         Assert.Empty(e.Aliases);
     }
 
+    [Theory]
+    [InlineData("Array.Empty<string>()")]
+    [InlineData("System.Array.Empty<string>()")]
+    public void Entry_with_array_empty_is_allowed(string aliasesExpr)
+    {
+        var e = Tier1VocabularyParser.Parse(Src($"new GlossaryEntry(\"a\", \"A\", \"d\", {aliasesExpr}),")).Single();
+        Assert.Empty(e.Aliases);
+    }
+
+    [Theory]
+    [InlineData("[]", new string[0])]
+    [InlineData("[\"x\", \"y\"]", new[] { "x", "y" })]
+    public void Entry_with_collection_expression_is_allowed(string aliasesExpr, string[] expected)
+    {
+        var e = Tier1VocabularyParser.Parse(Src($"new GlossaryEntry(\"a\", \"A\", \"d\", {aliasesExpr}),")).Single();
+        Assert.Equal(expected, e.Aliases);
+    }
+
     [Fact]
     public void Duplicate_standard_names_and_alias_clashes_are_rejected_like_the_core_validator()
     {
@@ -49,4 +67,12 @@ public class Tier1VocabularyParserTests
     [Fact]
     public void Non_literal_arguments_are_rejected() =>
         Assert.Throws<VocabularyException>(() => Tier1VocabularyParser.Parse(Src("new GlossaryEntry(Name, \"A\", \"d\", new string[0]),")));
+
+    [Theory]
+    [InlineData("Array.Empty<int>()")]
+    [InlineData("Array.Empty<string>(\"x\")")]
+    [InlineData("[Name]")]
+    [InlineData("[..other]")]
+    public void Invalid_alias_expressions_are_rejected(string aliasesExpr) =>
+        Assert.Throws<VocabularyException>(() => Tier1VocabularyParser.Parse(Src($"new GlossaryEntry(\"a\", \"A\", \"d\", {aliasesExpr}),")));
 }

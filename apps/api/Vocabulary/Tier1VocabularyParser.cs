@@ -42,14 +42,49 @@ public static class Tier1VocabularyParser
         string Lit(ExpressionSyntax e) => e is LiteralExpressionSyntax l && l.IsKind(SyntaxKind.StringLiteralExpression)
             ? l.Token.ValueText
             : throw new VocabularyException($"GlossaryEntry 的引數必須是字串常值（{e.GetLocation().GetLineSpan().StartLinePosition}）。");
-        InitializerExpressionSyntax? init = args[3].Expression switch
+        var aliases = ParseAliases(args[3].Expression, Lit);
+        return new(Lit(args[0].Expression), Lit(args[1].Expression), Lit(args[2].Expression), aliases);
+    }
+
+    static List<string> ParseAliases(ExpressionSyntax expr, Func<ExpressionSyntax, string> lit)
+    {
+        if (expr is InvocationExpressionSyntax inv && IsEmptyStringArrayCall(inv))
+            return [];
+
+        if (expr is CollectionExpressionSyntax col)
+            return col.Elements.Select(e => e is ExpressionElementSyntax ee
+                ? lit(ee.Expression)
+                : throw new VocabularyException($"GlossaryEntry 的別名必須是字串常值（{e.GetLocation().GetLineSpan().StartLinePosition}）。")).ToList();
+
+        InitializerExpressionSyntax? init = expr switch
         {
             ArrayCreationExpressionSyntax a => a.Initializer,
             ImplicitArrayCreationExpressionSyntax a => a.Initializer,
-            _ => throw new VocabularyException($"GlossaryEntry 的別名必須是字串陣列（{args[3].GetLocation().GetLineSpan().StartLinePosition}）。"),
+            _ => throw new VocabularyException($"GlossaryEntry 的別名必須是字串陣列（{expr.GetLocation().GetLineSpan().StartLinePosition}）。"),
         };
-        var aliases = init is null ? [] : init.Expressions.Select(Lit).ToList(); // new string[0] 沒有 initializer
-        return new(Lit(args[0].Expression), Lit(args[1].Expression), Lit(args[2].Expression), aliases);
+        return init is null ? [] : init.Expressions.Select(lit).ToList(); // new string[0] 沒有 initializer
+    }
+
+    static bool IsEmptyStringArrayCall(InvocationExpressionSyntax inv)
+    {
+        if (inv.ArgumentList.Arguments.Count != 0) return false;
+        if (inv.Expression is not MemberAccessExpressionSyntax
+            {
+                Name: GenericNameSyntax
+                {
+                    Identifier.ValueText: "Empty",
+                    TypeArgumentList.Arguments: [PredefinedTypeSyntax t]
+                },
+                Expression: var target
+            } || !t.Keyword.IsKind(SyntaxKind.StringKeyword))
+            return false;
+
+        return target is IdentifierNameSyntax { Identifier.ValueText: "Array" }
+            or MemberAccessExpressionSyntax
+            {
+                Expression: IdentifierNameSyntax { Identifier.ValueText: "System" },
+                Name: IdentifierNameSyntax { Identifier.ValueText: "Array" }
+            };
     }
 
     /// <summary>與 Tier1VocabularyValidator.Validate 相同：1) camel／Pascal 標準名各自不得重複；2) 別名不得撞上任何標準名；3) 同一別名不得屬於兩條詞條。</summary>
