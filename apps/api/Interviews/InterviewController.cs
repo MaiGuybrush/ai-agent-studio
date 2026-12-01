@@ -62,12 +62,60 @@ public class InterviewController(ICurrentUserService user, IdentityService ident
             ["reopen_reason"] = reason, ["submission_number"] = sub.Number,
             ["workflow"] = JsonNode.Parse(sub.WorkflowJson), ["tool_specs"] = specs,
         };
-        db.Interviews.Add(new Interview { TicketId = ticketId, ReopenReason = reason, OpeningContext = context.ToJsonString(JsonOpts.Relaxed), CreatedAt = time.GetUtcNow() });
+        db.Interviews.Add(new Interview { TicketId = ticketId, Origin = InterviewOrigin.Reopen, ReopenReason = reason, OpeningContext = context.ToJsonString(JsonOpts.Relaxed), CreatedAt = time.GetUtcNow() });
         db.TicketEvents.Add(new TicketEvent { TicketId = ticketId, Type = "ReopenInterview", ActorEmpNo = me.EmpNo, At = time.GetUtcNow(), FromValue = t.Status, ToValue = TicketStatus.Interviewing, Reason = reason });
         t.Status = TicketStatus.Interviewing;
         await db.SaveChangesAsync(ct);
         await drafts.ClearHumanEditsAsync(ticketId); // 人工修改標記在新一次 Interview 重新開始
         return Ok(new { status = TicketStatus.Label(TicketStatus.Interviewing) });
+    }
+
+    sealed record RestartBaseline(JsonArray Steps, JsonArray ToolSpecs, string? ReopenReason, string OpeningContext);
+
+    /// <summary>決定 Restart Interview 的基準（首次訪談為空草稿＋原始需求描述；#53 將擴充 Reopen 後快照基準）。</summary>
+    static RestartBaseline ResolveInitialBaseline(RequirementTicket t) => new([], [], null, t.Description);
+
+    /// <summary>重啟訪談（Restart Interview）：訪談中由負責的 CIM Engineer 放棄目前對話與草稿，回到本次訪談起點重新開始。</summary>
+    [HttpPost("restart")]
+    public async Task<IActionResult> Restart(string ticketId, CancellationToken ct)
+    {
+        if (await WhoAsync(ct) is not { IsCimEngineer: true } me) return Forbid();
+        var t = await db.Tickets.FirstOrDefaultAsync(x => x.Id == ticketId, ct);
+        if (t is null) return NotFound();
+        if (t.CimEngineerEmpNo != me.EmpNo) return Forbid();
+        if (t.Status != TicketStatus.Interviewing) return Problem("只有訪談中的需求單可以重啟訪談。", statusCode: 409);
+        if (runner.Find(ticketId) is not null) return Problem("目前有進行中的回覆，請先中止後再重啟訪談。", statusCode: 409);
+
+        var prev = await db.Interviews.AsNoTracking().Where(x => x.TicketId == ticketId).OrderByDescending(x => x.Id).FirstOrDefaultAsync(ct);
+        var baseline = ResolveInitialBaseline(t);
+        var now = time.GetUtcNow();
+        var next = new Interview
+        {
+            TicketId = ticketId,
+            Origin = InterviewOrigin.Restart,
+            ReopenReason = baseline.ReopenReason,
+            OpeningContext = baseline.OpeningContext,
+            CreatedAt = now,
+        };
+
+        await using var tx = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+        db.Interviews.Add(next);
+        await drafts.ResetAsync(ticketId, baseline.Steps, baseline.ToolSpecs);
+        await db.SaveChangesAsync(ct); // 取得 next.Id 寫入審計事件的 ToValue
+        db.TicketEvents.Add(new TicketEvent
+        {
+            TicketId = ticketId,
+            Type = "RestartInterview",
+            ActorEmpNo = me.EmpNo,
+            At = now,
+            FromValue = prev?.Id.ToString(),
+            ToValue = next.Id.ToString(),
+            Reason = null,
+        });
+        await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
+
+        return Ok(new { interviewId = next.Id, status = TicketStatus.Label(TicketStatus.Interviewing) });
     }
 
     async Task<UserIdentity?> WhoAsync(CancellationToken ct)
@@ -85,11 +133,11 @@ public class InterviewController(ICurrentUserService user, IdentityService ident
         if (!await db.Tickets.AnyAsync(x => x.Id == ticketId, ct)) return NotFound();
         var iv = await db.Interviews.AsNoTracking().Where(x => x.TicketId == ticketId).OrderByDescending(x => x.Id).FirstOrDefaultAsync(ct);
         var previous = await db.Interviews.AsNoTracking().Where(x => x.TicketId == ticketId && (iv == null || x.Id != iv.Id)).OrderByDescending(x => x.Id)
-            .Select(x => new { x.Id, x.ReopenReason, x.CreatedAt }).ToListAsync(ct);
+            .Select(x => new { x.Id, x.Origin, x.ReopenReason, x.CreatedAt }).ToListAsync(ct);
         return Ok(new
         {
             running = runner.Find(ticketId) != null, messages = iv is null ? [] : Display(iv.ConversationJson),
-            interviewId = iv?.Id, reopenReason = iv?.ReopenReason, openingContext = iv?.ReopenReason is null ? null : iv.OpeningContext, previous, // 舊對話連結（spec 8.6）
+            interviewId = iv?.Id, origin = iv?.Origin, reopenReason = iv?.ReopenReason, openingContext = iv?.ReopenReason is null ? null : iv.OpeningContext, previous, // 舊對話連結（spec 8.6）
         });
     }
 
@@ -99,7 +147,7 @@ public class InterviewController(ICurrentUserService user, IdentityService ident
     {
         if (await WhoAsync(ct) is not { IsCimEngineer: true }) return Forbid();
         var iv = await db.Interviews.AsNoTracking().FirstOrDefaultAsync(x => x.TicketId == ticketId && x.Id == interviewId, ct);
-        return iv is null ? NotFound() : Ok(new { interviewId = iv.Id, reopenReason = iv.ReopenReason, createdAt = iv.CreatedAt, messages = Display(iv.ConversationJson) });
+        return iv is null ? NotFound() : Ok(new { interviewId = iv.Id, origin = iv.Origin, reopenReason = iv.ReopenReason, createdAt = iv.CreatedAt, messages = Display(iv.ConversationJson) });
     }
 
     /// <summary>送訊息並以 SSE 串流本回合回覆。text 為空 = 重試上一則未得到回覆的使用者訊息。</summary>

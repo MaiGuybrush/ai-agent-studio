@@ -12,6 +12,7 @@ export interface TicketPermissions {
   canChat: boolean;
   canSubmit: boolean;
   canReopenInterview: boolean; // 已送出（含已完成）且為負責的 CIM Engineer
+  canRestartInterview: boolean; // 訪談中且為負責的 CIM Engineer
 }
 
 export interface Ticket {

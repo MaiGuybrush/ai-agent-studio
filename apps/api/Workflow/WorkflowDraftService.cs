@@ -224,4 +224,22 @@ public class WorkflowDraftService(StudioDb db, TimeProvider time)
         foreach (var d in await db.WorkflowDrafts.Where(x => x.TicketId == ticketId).ToListAsync()) d.HumanEditsJson = "[]";
         await db.SaveChangesAsync();
     }
+
+    /// <summary>
+    /// Restart Interview 重置兩份草稿為指定基準：同步 DraftJson 與 SeenJson、清空 HumanEditsJson，
+    /// 並在內容或人工標記有異動時遞增 Version（以樂觀鎖阻擋舊分頁誤存）。不呼叫 SaveChanges，由呼叫端同交易提交。
+    /// </summary>
+    public async Task ResetAsync(string ticketId, JsonArray stepsBaseline, JsonArray toolSpecsBaseline)
+    {
+        foreach (var (coll, baseline) in new[] { (WorkflowDraft.StepsDoc, stepsBaseline), (WorkflowDraft.ToolSpecsDoc, toolSpecsBaseline) })
+        {
+            var d = await Load(ticketId, coll);
+            var target = new JsonObject { [coll] = baseline.DeepClone() }.ToJsonString(J);
+            var changed = d.DraftJson != target || d.SeenJson != target || d.HumanEditsJson != "[]";
+            d.DraftJson = target;
+            d.SeenJson = target;
+            d.HumanEditsJson = "[]";
+            if (changed) d.Version++;
+        }
+    }
 }
