@@ -8,11 +8,12 @@ import json
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, BeforeValidator
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelMessagesTypeAdapter
@@ -74,13 +75,17 @@ async def delete_workflow_step(ctx: RunContext[Deps], step_id: str, override_hum
     return await call_tool(ctx, "DELETE", step_id, params={"override_human_edit": "true"} if override_human_edit else {})
 
 
+def _int_to_str(value: object) -> object:
+    return str(value) if isinstance(value, int) and not isinstance(value, bool) else value
+
+
 async def upsert_tool_spec(
     ctx: RunContext[Deps],
     spec_id: str,
     kind: str | None = None,
     purpose: str | None = None,
     system: str | None = None,
-    system_owner: str | None = None,
+    system_owner: Annotated[str | None, BeforeValidator(_int_to_str)] = None,
     side_effect: str | None = None,
     inputs: dict | None = None,
     outputs: dict | None = None,
@@ -150,7 +155,7 @@ def create_app(model: Model | None = None, api_key: str | None = None, tool_tran
         if model is None:
             raise HTTPException(503, "model not configured")
         history = ModelMessagesTypeAdapter.validate_python(req.messages)
-        agent = Agent(model, instructions=INSTRUCTIONS, deps_type=Deps,
+        agent = Agent(model, instructions=INSTRUCTIONS, deps_type=Deps, retries=3,
                       tools=[*make_readonly_tools(req.tool_api_base_url, req.run_token, tool_transport), upsert_workflow_step, delete_workflow_step, upsert_tool_spec, delete_tool_spec])
         q: asyncio.Queue[str | None] = asyncio.Queue()
 

@@ -81,3 +81,40 @@ def test_naming_check_forwards_all_field_names_and_surfaces_failure_to_model():
     assert any("eqptId" in t for t in tool_returns)  # 建議的標準名要讓模型看到
     assert any("503" in t and "Naming Check 暫停" in t for t in tool_returns)  # 詞彙取不到時，失敗原因要讓模型看到
     assert all("127.0.0.1:5080" not in t for t in tool_returns)  # 不得暴露內部服務 URL
+
+
+def test_upsert_tool_spec_accepts_integer_and_string_system_owner_as_string():
+    calls = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx.Response(200, json={"version": 2, "missing": []})
+
+    async def script(messages, info: AgentInfo):
+        returns = [p for m in messages for p in getattr(m, "parts", []) if isinstance(p, ToolReturnPart)]
+        if not returns:
+            yield {
+                0: DeltaToolCall(name="upsert_tool_spec", json_args=json.dumps({
+                    "spec_id": "ts_int", "kind": "New", "purpose": "查工單", "system": "MES",
+                    "system_owner": 10000001, "side_effect": "read"})),
+                1: DeltaToolCall(name="upsert_tool_spec", json_args=json.dumps({
+                    "spec_id": "ts_str", "kind": "New", "purpose": "查批號", "system": "MES",
+                    "system_owner": "10000002", "side_effect": "read"})),
+                2: DeltaToolCall(name="upsert_tool_spec", json_args=json.dumps({
+                    "spec_id": "ts_null", "kind": "Reuse", "purpose": "重用工具",
+                    "system_owner": None})),
+            }
+            return
+        yield "完成"
+
+    app = create_app(model=FunctionModel(stream_function=script), api_key="k", tool_transport=httpx.MockTransport(handler))
+    with TestClient(app).stream("POST", "/runs", json=body(), headers=KEY) as r:
+        evs = events(r)
+    assert evs[-1][0] == "done", evs[-1]
+
+    by_path = {path: payload for _, path, payload in calls}
+    assert by_path["/internal/tools/tool-specs/ts_int"]["system_owner"] == "10000001"
+    assert isinstance(by_path["/internal/tools/tool-specs/ts_int"]["system_owner"], str)
+    assert by_path["/internal/tools/tool-specs/ts_str"]["system_owner"] == "10000002"
+    assert "system_owner" not in by_path["/internal/tools/tool-specs/ts_null"]
+

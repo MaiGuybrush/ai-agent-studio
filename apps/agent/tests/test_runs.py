@@ -158,3 +158,43 @@ def test_client_disconnect_aborts_the_run():
     with c.stream("POST", "/runs", json=body("r10"), headers=KEY) as r:
         next(r.iter_lines())  # 收到第一行後直接斷線
     assert stopped.wait(5)
+
+
+def test_tool_validation_retries_allow_up_to_three_retries():
+    import httpx
+    from pydantic_ai.messages import ToolReturnPart
+    from pydantic_ai.models.function import DeltaToolCall
+
+    calls = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx.Response(200, json={"version": 2, "missing": []})
+
+    attempt = 0
+
+    async def script(messages, info: AgentInfo):
+        nonlocal attempt
+        ok_returns = [
+            p for m in messages for p in getattr(m, "parts", [])
+            if isinstance(p, ToolReturnPart) and "HTTP 200" in str(p.content)
+        ]
+        if ok_returns:
+            yield "完成"
+            return
+        attempt += 1
+        if attempt <= 3:
+            # 連續三次傳入格式錯誤的 inputs，驗證 retries=3 允許重試三次
+            yield {0: DeltaToolCall(name="upsert_tool_spec", json_args=json.dumps({"spec_id": "ts1", "inputs": "bad"}))}
+            return
+        # 第 4 次嘗試（第 3 次 retry）修正為正確格式
+        yield {0: DeltaToolCall(name="upsert_tool_spec", json_args=json.dumps({"spec_id": "ts1", "purpose": "查工單"}))}
+
+    c = TestClient(create_app(model=FunctionModel(stream_function=script), api_key="k",
+                              tool_transport=httpx.MockTransport(handler)))
+    with c.stream("POST", "/runs", json=body(), headers=KEY) as r:
+        evs = events(r)
+    assert evs[-1][0] == "done", evs[-1]
+    assert attempt == 4
+    assert len(calls) == 1 and calls[0][1] == "/internal/tools/tool-specs/ts1"
+
