@@ -72,8 +72,44 @@ public class InterviewController(ICurrentUserService user, IdentityService ident
 
     sealed record RestartBaseline(JsonArray Steps, JsonArray ToolSpecs, string? ReopenReason, string OpeningContext);
 
-    /// <summary>決定 Restart Interview 的基準（首次訪談為空草稿＋原始需求描述；#53 將擴充 Reopen 後快照基準）。</summary>
-    static RestartBaseline ResolveInitialBaseline(RequirementTicket t) => new([], [], null, t.Description);
+    /// <summary>決定 Restart Interview 的基準：首次訪談為空草稿＋原始需求描述；Reopen 後為最新送出快照＋延續的重開原因。</summary>
+    async Task<RestartBaseline> ResolveRestartBaselineAsync(RequirementTicket t, Interview? prev, CancellationToken ct)
+    {
+        var sub = await db.Submissions.AsNoTracking()
+            .Where(x => x.TicketId == t.Id)
+            .OrderByDescending(x => x.Number)
+            .FirstOrDefaultAsync(ct);
+        if (sub is null) return new([], [], null, t.Description);
+
+        var recs = await db.ToolSpecRecords.AsNoTracking().Where(r => r.TicketId == t.Id).ToListAsync(ct);
+        var revs = await db.ToolSpecRevisions.AsNoTracking().Where(r => r.TicketId == t.Id).ToListAsync(ct);
+        var steps = JsonNode.Parse(sub.WorkflowJson)!.AsArray();
+        var toolSpecs = new JsonArray();
+        var contextSpecs = new JsonArray();
+        foreach (var r in recs.OrderBy(r => r.SpecId))
+        {
+            var content = (JsonObject)JsonNode.Parse(revs.First(v => v.SpecId == r.SpecId && v.Revision == r.CurrentRevision).ContentJson)!;
+            contextSpecs.Add(new JsonObject { ["id"] = r.SpecId, ["revision"] = r.CurrentRevision, ["state"] = r.State, ["content"] = content.DeepClone() });
+            var draftSpec = (JsonObject)content.DeepClone();
+            draftSpec["id"] = r.SpecId;
+            draftSpec.Remove("system_owner_name");
+            toolSpecs.Add(draftSpec);
+        }
+        var reopenReason = prev?.ReopenReason
+            ?? await db.Interviews.AsNoTracking()
+                .Where(x => x.TicketId == t.Id && x.ReopenReason != null)
+                .OrderByDescending(x => x.Id)
+                .Select(x => x.ReopenReason)
+                .FirstOrDefaultAsync(ct);
+        var context = new JsonObject
+        {
+            ["reopen_reason"] = reopenReason,
+            ["submission_number"] = sub.Number,
+            ["workflow"] = steps.DeepClone(),
+            ["tool_specs"] = contextSpecs,
+        };
+        return new(steps, toolSpecs, reopenReason, context.ToJsonString(JsonOpts.Relaxed));
+    }
 
     /// <summary>重啟訪談（Restart Interview）：訪談中由負責的 CIM Engineer 放棄目前對話與草稿，回到本次訪談起點重新開始。</summary>
     [HttpPost("restart")]
@@ -87,7 +123,7 @@ public class InterviewController(ICurrentUserService user, IdentityService ident
         if (runner.Find(ticketId) is not null) return Problem("目前有進行中的回覆，請先中止後再重啟訪談。", statusCode: 409);
 
         var prev = await db.Interviews.AsNoTracking().Where(x => x.TicketId == ticketId).OrderByDescending(x => x.Id).FirstOrDefaultAsync(ct);
-        var baseline = ResolveInitialBaseline(t);
+        var baseline = await ResolveRestartBaselineAsync(t, prev, ct);
         var now = time.GetUtcNow();
         var next = new Interview
         {

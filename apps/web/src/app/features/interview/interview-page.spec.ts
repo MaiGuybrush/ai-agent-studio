@@ -650,4 +650,94 @@ describe('InterviewPageComponent', () => {
       expect(labels).toEqual(['2026-01-03（重啟）', '2026-01-02（重開）', '2026-01-01（首次）']);
     });
   });
+
+  describe('restart interview after reopen (#53)', () => {
+    it('reloads restored workflow and tool spec baselines, keeps reopen reason, and clears local unsaved edits', async () => {
+      const { fx, root, svc, conv, draft, specs, settle } = setup({
+        ticket: ticket(true),
+        conv: {
+          running: false,
+          origin: 'Reopen',
+          reopenReason: '補新流程需求',
+          messages: [{ role: 'user', text: '重開後走偏的討論' }],
+          previous: [{ id: 1, origin: 'Initial', reopenReason: null, createdAt: '2026-01-01T00:00:00Z' }],
+        },
+      });
+      draft.current = {
+        version: 4,
+        steps: [{ id: 's1', description: '改壞的步驟' }, { id: 's3', description: '本次新增步驟' }],
+        humanEdits: ['steps.s1.description'],
+      };
+      specs.current = {
+        version: 4,
+        steps: [
+          { id: 'ts1', kind: 'New', purpose: '改壞的查工單' },
+          { id: 'ts3', kind: 'New', purpose: '未送出新增規格' },
+        ],
+        humanEdits: ['tool_specs.ts1.purpose'],
+        missing: {},
+      };
+      fx.detectChanges(); await settle();
+
+      // 製造本地未儲存編輯（Workflow Definition 與 Tool Spec）
+      (root.querySelector('button.add') as HTMLButtonElement).click();
+      fx.detectChanges();
+      expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(false);
+
+      (root.querySelectorAll('.col-right .tab')[1] as HTMLElement).click(); fx.detectChanges();
+      const purpose = root.querySelector('.specs .f-purpose') as HTMLTextAreaElement;
+      purpose.value = '本地尚未存檔的修改'; purpose.dispatchEvent(new Event('input'));
+      fx.detectChanges();
+      expect((root.querySelector('button.save-specs') as HTMLButtonElement).disabled).toBe(false);
+
+      // 模擬後端 Reopen 後重啟：還原最新送出快照基準，並保留重開原因
+      svc.restart.mockImplementationOnce(async () => {
+        conv.current = {
+          running: false,
+          origin: 'Restart',
+          reopenReason: '補新流程需求',
+          messages: [],
+          previous: [
+            { id: 2, origin: 'Reopen', reopenReason: '補新流程需求', createdAt: '2026-01-02T00:00:00Z' },
+            { id: 1, origin: 'Initial', reopenReason: null, createdAt: '2026-01-01T00:00:00Z' },
+          ],
+        };
+        draft.current = {
+          version: 5,
+          steps: [{ id: 's1', description: '步驟一：查工單' }, { id: 's2', description: '步驟二：查設備' }],
+          humanEdits: [],
+        };
+        specs.current = {
+          version: 5,
+          steps: [
+            { id: 'ts1', kind: 'New', purpose: '查工單' },
+            { id: 'ts2', kind: 'New', purpose: '查設備' },
+          ],
+          humanEdits: [],
+          missing: {},
+        };
+        return { interviewId: 3, status: '訪談中' };
+      });
+
+      (root.querySelector('button.restart-interview') as HTMLButtonElement).click(); fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click(); await settle();
+
+      // 對話清空、重開原因保留、舊對話清單含（重開）與（首次）
+      expect(bubbles(root)).toEqual([]);
+      expect(root.textContent).toContain('補新流程需求');
+      const labels = Array.from(root.querySelectorAll('.old-link')).map((b) => b.textContent!.trim());
+      expect(labels).toEqual(['2026-01-02（重開）', '2026-01-01（首次）']);
+
+      // Tool Spec 草稿已還原基準（ts1、ts2，移除 ts3）且 specsDirty 已清除
+      const specPurposes = Array.from(root.querySelectorAll('.specs .f-purpose')).map((el) => (el as HTMLTextAreaElement).value);
+      expect(specPurposes).toEqual(['查工單', '查設備']);
+      expect((root.querySelector('button.save-specs') as HTMLButtonElement).disabled).toBe(true);
+
+      // 切回 Workflow Definition tab 確認草稿已還原基準（s1、s2）且 dirty 已清除
+      (root.querySelectorAll('.col-right .tab')[0] as HTMLElement).click(); fx.detectChanges();
+      const stepDescs = Array.from(root.querySelectorAll('.wf .step textarea')).map((el) => (el as HTMLTextAreaElement).value);
+      expect(stepDescs).toEqual(['步驟一：查工單', '步驟二：查設備']);
+      expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(true);
+    });
+  });
 });

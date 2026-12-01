@@ -32,7 +32,15 @@ public class RestartInterviewTests : IDisposable
             b.ConfigureServices(s =>
             {
                 s.RemoveAll<StudioConfigProvider>(); s.AddSingleton(new StudioConfigProvider(path, _ => "k"));
-                s.RemoveAll<IMcpTransportFactory>(); s.AddSingleton<IMcpTransportFactory>(McpToolCatalogTests.GwFactory());
+                s.RemoveAll<IMcpTransportFactory>(); s.AddSingleton<IMcpTransportFactory>(new McpToolCatalogTests.FakeServers(new()
+                {
+                    ["gw"] = [new ModelContextProtocol.Protocol.Tool
+                    {
+                        Name = "get_order",
+                        InputSchema = McpToolCatalogTests.Obj("""{"eqptId":{"type":"string"}}"""),
+                        OutputSchema = McpToolCatalogTests.Obj("""{"status":{"type":"string"}}"""),
+                    }],
+                }));
                 s.RemoveAll<IVocabularySource>(); s.AddSingleton<IVocabularySource>(new FakeSource { Sha = "sha1", Text = "class T { static object[] E = new[] { new GlossaryEntry(\"eqptId\", \"EqptId\", \"d\", new[] { \"a\" }), new GlossaryEntry(\"status\", \"Status\", \"d\", new[] { \"b\" }) }; }" });
                 s.RemoveAll<IVocabularyAlert>(); s.AddSingleton<IVocabularyAlert>(new FakeAlert());
                 s.RemoveAll<IVocabularyProposalClient>(); s.AddSingleton<IVocabularyProposalClient>(new FakeProposals());
@@ -249,5 +257,178 @@ public class RestartInterviewTests : IDisposable
         Assert.Equal(2, prev.Count);
         Assert.Equal("Restart", prev[0].GetProperty("origin").GetString());
         Assert.Equal("Initial", prev[1].GetProperty("origin").GetString());
+    }
+
+    [Fact]
+    public async Task Restart_after_reopen_restores_workflow_and_tool_spec_baselines_keeps_reopen_context_and_preserves_history()
+    {
+        using var f = await Make();
+
+        // 1. 首次訪談：對話、建立 workflow steps 與兩份 tool specs、建立 PendingTerm，然後送出
+        await Sse.Read(await f.Send("CIM1", "首次訪談訊息"));
+        await Agent(f).PutAsJsonAsync("/internal/tools/workflow-steps/s1", new { description = "步驟一：查工單", tool_spec = "ts1" });
+        await Agent(f).PutAsJsonAsync("/internal/tools/workflow-steps/s2", new { description = "步驟二：查設備", tool_spec = "ts2" });
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts1", Spec("查工單"));
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts2", Spec("查設備"));
+        Assert.Equal(HttpStatusCode.Created, (await f.As("CIM1").PostAsJsonAsync("/api/tickets/T-1/pending-terms", new { term = "waferLot", explanation = "晶圓批次" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsync("/api/tickets/T-1/submit", null)).StatusCode);
+
+        // 2. 產生 FeasibilityReview 與 InterfaceSnapshot（歷史成果）
+        Assert.Equal(HttpStatusCode.OK, (await f.As("10000001").PutAsJsonAsync("/api/reviews/T-1/ts1", new { result = "Feasible", estimatedDays = 2 })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsJsonAsync("/api/tickets/T-1/specs/ts1/implementing", new { })).StatusCode);
+        var implRes = await TicketFactory.Json(await f.As("CIM1").PostAsJsonAsync("/api/tickets/T-1/specs/ts1/implemented", new { serverKey = "gw", toolName = "get_order" }));
+        Assert.True(implRes.GetProperty("passed").GetBoolean());
+
+        // 3. Reopen Interview
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsJsonAsync("/api/tickets/T-1/interview/reopen", new { reason = "補新流程需求" })).StatusCode);
+        await Sse.Read(await f.Send("CIM1", "重開後走偏的討論"));
+        var beforeConv = await f.Conversation("CIM1");
+        var reopenInterviewId = beforeConv.GetProperty("interviewId").GetInt64();
+        Assert.Equal("Reopen", beforeConv.GetProperty("origin").GetString());
+        Assert.Equal(2, f.Runs().Count);
+
+        // 4. 在 Reopen 後的訪談中弄亂 workflow steps 與 tool specs（修改既有項目、新增未送出項目、留下人工修改標記）
+        var wf0 = await TicketFactory.Json(await f.As("CIM1").GetAsync("/api/tickets/T-1/workflow-draft"));
+        var wfDirtyRes = await f.As("CIM1").PutAsJsonAsync("/api/tickets/T-1/workflow-draft", new
+        {
+            version = wf0.GetProperty("version").GetInt32(),
+            steps = new object[]
+            {
+                new { id = "s1", description = "被改壞的步驟一", tool_spec = "ts1" },
+                new { id = "s3", description = "本次新增未送出步驟" },
+            },
+        });
+        Assert.Equal(HttpStatusCode.OK, wfDirtyRes.StatusCode);
+        var wfBefore = await TicketFactory.Json(wfDirtyRes);
+        var oldWfVersion = wfBefore.GetProperty("version").GetInt32();
+        Assert.NotEmpty(wfBefore.GetProperty("humanEdits").EnumerateArray());
+
+        var ts0 = await TicketFactory.Json(await f.As("CIM1").GetAsync("/api/tickets/T-1/tool-spec-draft"));
+        var tsDirtyRes = await f.As("CIM1").PutAsJsonAsync("/api/tickets/T-1/tool-spec-draft", new
+        {
+            version = ts0.GetProperty("version").GetInt32(),
+            steps = new object[]
+            {
+                new
+                {
+                    id = "ts1", kind = "New", purpose = "被改壞的查工單", system = "MES", side_effect = "read", system_owner = "10000001",
+                    inputs = new { type = "object", properties = new { eqptId = new { type = "string" } } },
+                    outputs = new { type = "object", properties = new { status = new { type = "string" } } },
+                },
+                new
+                {
+                    id = "ts3", kind = "New", purpose = "本次新增未送出規格", system = "MES", side_effect = "read", system_owner = "10000001",
+                    inputs = new { type = "object", properties = new { eqptId = new { type = "string" } } },
+                    outputs = new { type = "object", properties = new { status = new { type = "string" } } },
+                },
+            },
+        });
+        Assert.Equal(HttpStatusCode.OK, tsDirtyRes.StatusCode);
+        var tsBefore = await TicketFactory.Json(tsDirtyRes);
+        var oldTsVersion = tsBefore.GetProperty("version").GetInt32();
+        Assert.NotEmpty(tsBefore.GetProperty("humanEdits").EnumerateArray());
+
+        // 5. 執行 Restart Interview（免填原因）
+        var res = await Restart(f.As("CIM1"));
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        var body = await TicketFactory.Json(res);
+        var newInterviewId = body.GetProperty("interviewId").GetInt64();
+        Assert.True(newInterviewId > reopenInterviewId);
+
+        // 6. 驗證 Workflow Definition 草稿完全還原為最新 Submission 的 Workflow 快照，humanEdits 清除，version 遞增
+        var wfAfter = await TicketFactory.Json(await f.As("CIM1").GetAsync("/api/tickets/T-1/workflow-draft"));
+        var wfSteps = wfAfter.GetProperty("steps").EnumerateArray().ToList();
+        Assert.Equal(2, wfSteps.Count);
+        Assert.Equal(("s1", "步驟一：查工單"), (wfSteps[0].GetProperty("id").GetString(), wfSteps[0].GetProperty("description").GetString()));
+        Assert.Equal(("s2", "步驟二：查設備"), (wfSteps[1].GetProperty("id").GetString(), wfSteps[1].GetProperty("description").GetString()));
+        Assert.Empty(wfAfter.GetProperty("humanEdits").EnumerateArray());
+        Assert.True(wfAfter.GetProperty("version").GetInt32() > oldWfVersion);
+        Assert.Equal(HttpStatusCode.Conflict, (await f.As("CIM1").PutAsJsonAsync("/api/tickets/T-1/workflow-draft", new { version = oldWfVersion, steps = Array.Empty<object>() })).StatusCode);
+
+        // 7. 驗證 Tool Spec 草稿完全還原為最新凍結 Revision（ts1 還原、ts2 還原、ts3 移除），humanEdits 清除，version 遞增
+        var tsAfter = await TicketFactory.Json(await f.As("CIM1").GetAsync("/api/tickets/T-1/tool-spec-draft"));
+        var tsItems = tsAfter.GetProperty("steps").EnumerateArray().ToDictionary(x => x.GetProperty("id").GetString()!);
+        Assert.Equal(2, tsItems.Count);
+        Assert.Equal("查工單", tsItems["ts1"].GetProperty("purpose").GetString());
+        Assert.Equal("查設備", tsItems["ts2"].GetProperty("purpose").GetString());
+        Assert.False(tsItems.ContainsKey("ts3"));
+        Assert.Empty(tsAfter.GetProperty("humanEdits").EnumerateArray());
+        Assert.True(tsAfter.GetProperty("version").GetInt32() > oldTsVersion);
+        Assert.Equal(HttpStatusCode.Conflict, (await f.As("CIM1").PutAsJsonAsync("/api/tickets/T-1/tool-spec-draft", new { version = oldTsVersion, steps = Array.Empty<object>() })).StatusCode);
+
+        // 8. 驗證新 Interview：origin = Restart，空白對話，延續原 ReopenReason 與最新送出快照作為 OpeningContext，舊對話移入 previous
+        var afterConv = await f.Conversation("CIM1");
+        Assert.Equal(newInterviewId, afterConv.GetProperty("interviewId").GetInt64());
+        Assert.Equal("Restart", afterConv.GetProperty("origin").GetString());
+        Assert.Equal("補新流程需求", afterConv.GetProperty("reopenReason").GetString());
+        Assert.Empty(afterConv.GetProperty("messages").EnumerateArray());
+        var ctx = afterConv.GetProperty("openingContext").GetString()!;
+        Assert.Contains("補新流程需求", ctx);
+        Assert.Contains("步驟一：查工單", ctx);
+        Assert.Contains("查設備", ctx);
+        Assert.DoesNotContain("本次新增未送出規格", ctx);
+
+        var prev = afterConv.GetProperty("previous").EnumerateArray().ToList();
+        Assert.Equal(2, prev.Count);
+        Assert.Equal((reopenInterviewId, "Reopen", "補新流程需求"), (prev[0].GetProperty("id").GetInt64(), prev[0].GetProperty("origin").GetString(), prev[0].GetProperty("reopenReason").GetString()));
+        Assert.Equal("Initial", prev[1].GetProperty("origin").GetString());
+
+        // 9. 驗證所有歷史 Submission、ToolSpecRevision、FeasibilityReview、InterfaceSnapshot、AgentRun、PendingTerm 皆原封不動
+        Assert.Equal(2, f.Runs().Count);
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<StudioDb>();
+            Assert.Single(db.Submissions, x => x.TicketId == "T-1" && x.Number == 1);
+            Assert.Equal(2, db.ToolSpecRevisions.Count(x => x.TicketId == "T-1"));
+            Assert.Single(db.FeasibilityReviews, x => x.TicketId == "T-1" && x.SpecId == "ts1");
+            Assert.Single(db.InterfaceSnapshots, x => x.TicketId == "T-1" && x.SpecId == "ts1");
+            Assert.Single(db.PendingTerms, x => x.Term == "waferLot");
+        }
+    }
+
+    [Fact]
+    public async Task Resubmit_after_reopen_and_restart_creates_new_revision_only_for_subsequently_changed_specs()
+    {
+        using var f = await Make();
+
+        // 1. 首次訪談並送出兩份 Tool Spec
+        await Sse.Read(await f.Send("CIM1", "首次對話"));
+        await Agent(f).PutAsJsonAsync("/internal/tools/workflow-steps/s1", new { description = "原步驟", tool_spec = "ts1" });
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts1", Spec("查工單"));
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts2", Spec("查設備"));
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsync("/api/tickets/T-1/submit", null)).StatusCode);
+
+        // 2. Reopen 後改壞 ts1、新增未送出的 ts3
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsJsonAsync("/api/tickets/T-1/interview/reopen", new { reason = "需求微調" })).StatusCode);
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts1", new { purpose = "重開後誤改" });
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts3", Spec("未送出新增"));
+
+        // 3. 第一次 Restart：確認對話送出時 agent 收到的是 Reopen 基準 OpeningContext（不含 ts3）
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+        await Sse.Read(await f.Send("CIM1", "重啟後第一輪"));
+        var firstReq = f.Agent.Requests[^1];
+        Assert.Contains("需求微調", firstReq.OpeningContext);
+        Assert.Contains("查工單", firstReq.OpeningContext);
+        Assert.DoesNotContain("未送出新增", firstReq.OpeningContext);
+
+        // 4. 連續第二次 Restart：仍延續原 ReopenReason，且 previous 依序為 Restart、Reopen、Initial
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+        var conv = await f.Conversation("CIM1");
+        Assert.Equal("Restart", conv.GetProperty("origin").GetString());
+        Assert.Equal("需求微調", conv.GetProperty("reopenReason").GetString());
+        var prevOrigins = conv.GetProperty("previous").EnumerateArray().Select(x => x.GetProperty("origin").GetString()).ToList();
+        Assert.Equal(["Restart", "Reopen", "Initial"], prevOrigins);
+
+        // 5. 僅修改 ts2 後再次送出：ts1 維持 revision 1、ts2 進版至 revision 2、未送出的 ts3 不存在
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts2", new { purpose = "查設備 v2" });
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsync("/api/tickets/T-1/submit", null)).StatusCode);
+
+        var sub = await TicketFactory.Json(await f.As("CIM1").GetAsync("/api/tickets/T-1/submission"));
+        Assert.Equal(2, sub.GetProperty("submissions").GetArrayLength());
+        var specs = sub.GetProperty("toolSpecs").EnumerateArray().ToDictionary(x => x.GetProperty("specId").GetString()!);
+        Assert.Equal(2, specs.Count);
+        Assert.Equal(1, specs["ts1"].GetProperty("revision").GetInt32());
+        Assert.Equal(2, specs["ts2"].GetProperty("revision").GetInt32());
+        Assert.False(specs.ContainsKey("ts3"));
     }
 }
