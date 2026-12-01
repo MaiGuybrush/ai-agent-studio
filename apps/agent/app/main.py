@@ -5,6 +5,7 @@
 """
 import asyncio
 import json
+import logging
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ from app.config import Config, load_config
 from app.tools import make_readonly_tools
 
 INSTRUCTIONS = (Path(__file__).parent / "instructions.md").read_text(encoding="utf-8")
+logger = logging.getLogger(__name__)
 
 
 class RunRequest(BaseModel):
@@ -176,6 +178,7 @@ def create_app(model: Model | None = None, api_key: str | None = None, tool_tran
             except asyncio.CancelledError:
                 await q.put(sse("error", {"code": "cancelled", "message": "已中止"}))
             except Exception as e:  # 模型端點錯誤（含 429／配額）一律轉成明確的錯誤事件
+                logger.exception("Agent run failed (run_id=%s): %s", req.run_id, e)
                 busy = isinstance(e, ModelHTTPError) and e.status_code == 429
                 await q.put(sse("error", {"code": "model_busy" if busy else "error", "message": str(e)}))
             finally:

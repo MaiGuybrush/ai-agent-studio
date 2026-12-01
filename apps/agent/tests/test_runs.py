@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import threading
 import time
 
@@ -197,4 +198,56 @@ def test_tool_validation_retries_allow_up_to_three_retries():
     assert evs[-1][0] == "done", evs[-1]
     assert attempt == 4
     assert len(calls) == 1 and calls[0][1] == "/internal/tools/tool-specs/ts1"
+
+
+def test_tool_validation_exhausted_logs_cause_and_traceback(caplog):
+    from pydantic_ai.models.function import DeltaToolCall
+
+    async def always_invalid(messages, info: AgentInfo):
+        yield {0: DeltaToolCall(name="upsert_tool_spec", json_args=json.dumps({"spec_id": "ts1", "inputs": "bad"}))}
+
+    with caplog.at_level(logging.ERROR, logger="app.main"):
+        with client(FunctionModel(stream_function=always_invalid)).stream("POST", "/runs", json=body("r-val-fail"), headers=KEY) as r:
+            evs = events(r)
+
+    assert evs[-1][0] == "error"
+    assert evs[-1][1]["code"] == "error"
+    assert set(evs[-1][1].keys()) == {"code", "message"}
+    assert "bad" not in evs[-1][1]["message"]
+
+    error_records = [rec for rec in caplog.records if rec.name == "app.main" and rec.levelno >= logging.ERROR]
+    assert len(error_records) == 1
+    assert "r-val-fail" in caplog.text
+    assert "UnexpectedModelBehavior" in caplog.text
+    assert "ValidationError" in caplog.text
+    assert "inputs" in caplog.text
+    assert "bad" in caplog.text
+
+
+def test_cancel_does_not_log_error(caplog):
+    async def slow(messages, info: AgentInfo):
+        yield "開始"
+        await asyncio.sleep(10)
+
+    c = client(FunctionModel(stream_function=slow))
+    got = []
+
+    def consume():
+        with c.stream("POST", "/runs", json=body("r-cancel-log"), headers=KEY) as r:
+            got.extend(events(r))
+
+    with caplog.at_level(logging.ERROR, logger="app.main"):
+        t = threading.Thread(target=consume)
+        t.start()
+        for _ in range(50):
+            if c.post("/runs/r-cancel-log/cancel", headers=KEY).status_code == 200:
+                break
+            time.sleep(0.1)
+        t.join(5)
+
+    assert not t.is_alive()
+    assert got[-1] == ("error", {"code": "cancelled", "message": "已中止"})
+    assert [rec for rec in caplog.records if rec.name == "app.main" and rec.levelno >= logging.ERROR] == []
+
+
 
