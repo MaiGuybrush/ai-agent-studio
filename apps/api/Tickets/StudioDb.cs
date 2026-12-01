@@ -83,6 +83,7 @@ public class StudioDb(DbContextOptions<StudioDb> options) : DbContext(options)
         {
             e.ToTable("interview");
             e.HasIndex(x => x.TicketId);
+            e.Property(x => x.Origin).HasMaxLength(32).HasDefaultValue(AiAgentStudio.Api.Interviews.InterviewOrigin.Initial);
             e.Property(x => x.ConversationJson).HasColumnType("jsonb");
         });
         b.Entity<AiAgentStudio.Api.Interviews.AgentRun>(e =>

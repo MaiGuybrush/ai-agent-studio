@@ -9,12 +9,15 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
 }
+export type InterviewOrigin = 'Initial' | 'Reopen' | 'Restart';
 export interface Conversation {
   running: boolean;
   messages: ChatMessage[];
+  /** 建立來源：Initial（首次）／Reopen（重開）／Restart（重啟）。 */
+  origin?: InterviewOrigin | null;
   /** 重開 Interview 產生的對話才有（spec 8.6）；previous 是舊對話，可唯讀查閱。 */
   reopenReason?: string | null;
-  previous?: { id: number; reopenReason: string | null; createdAt: string }[];
+  previous?: { id: number; origin?: InterviewOrigin; reopenReason: string | null; createdAt: string }[];
 }
 
 export interface WfStep {
@@ -156,6 +159,11 @@ export class InterviewService {
 
   cancel(ticketId: string): Promise<unknown> {
     return firstValueFrom(this.http.post(this.url(ticketId, '/cancel'), {}));
+  }
+
+  /** 重啟訪談（Restart Interview）：訪談中放棄目前對話與草稿，回到本次訪談起點重新開始。 */
+  restart(ticketId: string): Promise<{ interviewId: number; status: string }> {
+    return firstValueFrom(this.http.post<{ interviewId: number; status: string }>(this.url(ticketId, '/restart'), {}));
   }
 
   /** 送訊息並串流本回合回覆；text 為 null = 重試上一則沒得到回覆的訊息。 */

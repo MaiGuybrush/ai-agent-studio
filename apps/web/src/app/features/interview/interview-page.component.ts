@@ -50,6 +50,12 @@ const MAX_RECONNECT = 5;
         @for (s of stages; track s; let i = $index) {
           <div class="stage" [class.cur]="i + 1 === stage()" [class.done]="i + 1 < stage()">{{ i + 1 }} {{ s }}</div>
         }
+        @if (canRestartInterview()) {
+          <div class="mt-4 pt-3 border-t">
+            <button type="button" class="restart-interview w-full text-sm border border-red-300 text-red-700 rounded px-2 py-1 hover:bg-red-50 disabled:opacity-50"
+              [disabled]="restartDisabled()" (click)="openRestartConfirm()">重新開始訪談</button>
+          </div>
+        }
       </aside>
 
       <section class="col-mid">
@@ -60,7 +66,7 @@ const MAX_RECONNECT = 5;
           <p class="previous text-xs mb-2">
             舊對話：
             @for (p of previous(); track p.id) {
-              <button class="old-link underline text-blue-700 mr-2" (click)="viewOld(p.id)">{{ p.createdAt.slice(0, 10) }}{{ p.reopenReason ? '（重開）' : '（首次）' }}</button>
+              <button class="old-link underline text-blue-700 mr-2" (click)="viewOld(p.id)">{{ p.createdAt.slice(0, 10) }}{{ originLabel(p) }}</button>
             }
           </p>
         }
@@ -253,6 +259,20 @@ const MAX_RECONNECT = 5;
         }
       </aside>
     </div>
+    @if (confirmingRestart()) {
+      <div class="restart-dialog fixed inset-0 z-50 flex items-center justify-center bg-black/40" role="dialog" aria-modal="true" (keydown.escape)="cancelRestartConfirm()">
+        <div class="bg-white rounded-lg shadow-lg p-5 max-w-md w-full space-y-3">
+          <h4 class="font-semibold text-base">確認重新開始訪談？</h4>
+          <p class="text-sm text-slate-600">
+            將開啟全新空白對話，原本的對話紀錄會永久保留於歷史紀錄中；Workflow Definition 與 Tool Spec 草稿將重置回本次訪談起點，所有未儲存的手動編輯將會遺失。
+          </p>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" class="restart-cancel border rounded px-3 py-1 text-sm" [disabled]="restarting()" (click)="cancelRestartConfirm()">取消</button>
+            <button type="button" class="restart-confirm rounded px-3 py-1 text-sm bg-red-600 text-white disabled:opacity-50" [disabled]="restarting()" (click)="confirmRestart()">確認重新開始</button>
+          </div>
+        </div>
+      </div>
+    }
   `,
 })
 export class InterviewPageComponent {
@@ -275,6 +295,12 @@ export class InterviewPageComponent {
   async viewOld(id: number): Promise<void> {
     try { this.oldMessages.set((await this.interview.oldConversation(this.id, id)).messages); }
     catch (e) { this.error.set(errorMessage(e, '無法載入舊對話。')); }
+  }
+  originLabel(p: NonNullable<Conversation['previous']>[number]): string {
+    if (p.origin === 'Restart') return '（重啟）';
+    if (p.origin === 'Reopen') return '（重開）';
+    if (p.origin === 'Initial') return '（首次）';
+    return p.reopenReason ? '（重開）' : '（首次）';
   }
   readonly running = signal(false);
   readonly error = signal<string | null>(null);
@@ -414,6 +440,58 @@ export class InterviewPageComponent {
   }
   canChat(): boolean {
     return !!this.ticket()?.permissions.canChat;
+  }
+  readonly confirmingRestart = signal(false);
+  readonly restarting = signal(false);
+  canRestartInterview(): boolean {
+    return !!this.ticket()?.permissions.canRestartInterview;
+  }
+  restartDisabled(): boolean {
+    return this.running() || this.restarting();
+  }
+  openRestartConfirm(): void {
+    if (this.restartDisabled()) return;
+    this.confirmingRestart.set(true);
+  }
+  cancelRestartConfirm(): void {
+    if (this.restarting()) return;
+    this.confirmingRestart.set(false);
+  }
+  async confirmRestart(): Promise<void> {
+    if (this.restarting()) return;
+    this.restarting.set(true);
+    try {
+      await this.interview.restart(this.id);
+      this.confirmingRestart.set(false);
+      this.clearLocalState();
+      const [t, c] = await Promise.all([this.tickets.get(this.id), this.interview.conversation(this.id)]);
+      this.ticket.set(t);
+      this.messages.set(c.messages);
+      this.reopenReason.set(c.reopenReason ?? null);
+      this.previous.set(c.previous ?? []);
+      await Promise.all([this.loadDraft(), this.loadSpecs(), this.refreshSubmission()]);
+    } catch (e) {
+      this.confirmingRestart.set(false);
+      this.error.set(errorMessage(e, '重新開始訪談失敗。'));
+    } finally {
+      this.restarting.set(false);
+    }
+  }
+  private clearLocalState(): void {
+    this.draft.set('');
+    this.oldMessages.set(null);
+    this.dirty.set(false);
+    this.specsDirty.set(false);
+    this.error.set(null);
+    this.draftError.set(null);
+    this.specError.set(null);
+    this.submitError.set(null);
+    this.confirmError.set(null);
+    this.actionError.set(null);
+    this.explanations.set({});
+    this.reviseId.set(null);
+    this.implId.set(null);
+    this.compliance.set(null);
   }
   checked(e: Event): boolean {
     return (e.target as HTMLInputElement).checked;
