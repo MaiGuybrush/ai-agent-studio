@@ -447,13 +447,14 @@ export class InterviewPageComponent {
   canRestartInterview(): boolean {
     return !!this.ticket()?.permissions.canRestartInterview;
   }
-  private hasRestartableState(): boolean {
+  private hasServerRestartableState(): boolean {
     return this.hasRestartableChanges()
       || this.messages().length > 0
-      || this.dirty()
-      || this.specsDirty()
       || (this.wf()?.humanEdits.length ?? 0) > 0
       || (this.specDraft?.humanEdits.length ?? 0) > 0;
+  }
+  private hasRestartableState(): boolean {
+    return this.hasServerRestartableState() || this.dirty() || this.specsDirty();
   }
   restartDisabled(): boolean {
     return this.running() || this.restarting() || !this.hasRestartableState();
@@ -468,11 +469,7 @@ export class InterviewPageComponent {
   }
   async confirmRestart(): Promise<void> {
     if (this.restarting()) return;
-    const hadLocalOnly = !this.hasRestartableChanges()
-      && this.messages().length === 0
-      && (this.wf()?.humanEdits.length ?? 0) === 0
-      && (this.specDraft?.humanEdits.length ?? 0) === 0
-      && (this.dirty() || this.specsDirty());
+    const hadLocalOnly = !this.hasServerRestartableState() && (this.dirty() || this.specsDirty());
     this.restarting.set(true);
     try {
       await this.interview.restart(this.id);
@@ -480,7 +477,8 @@ export class InterviewPageComponent {
       await this.reloadAfterRestart();
     } catch (e) {
       this.confirmingRestart.set(false);
-      if (hadLocalOnly && (e as { status?: number }).status === 409) {
+      const err = e as { status?: number; error?: { error?: string } };
+      if (hadLocalOnly && err.status === 409 && err.error?.error === 'nothing_to_restart') {
         await this.reloadAfterRestart();
       } else {
         this.error.set(errorMessage(e, '重新開始訪談失敗。'));
@@ -489,15 +487,19 @@ export class InterviewPageComponent {
       this.restarting.set(false);
     }
   }
+  private async loadPageState(): Promise<{ ticket: Ticket; conv: Conversation }> {
+    const [ticket, conv] = await Promise.all([this.tickets.get(this.id), this.interview.conversation(this.id)]);
+    this.ticket.set(ticket);
+    this.messages.set(conv.messages);
+    this.reopenReason.set(conv.reopenReason ?? null);
+    this.hasRestartableChanges.set(!!conv.hasRestartableChanges);
+    this.previous.set(conv.previous ?? []);
+    await Promise.all([this.loadDraft(), this.loadSpecs(), this.refreshSubmission()]);
+    return { ticket, conv };
+  }
   private async reloadAfterRestart(): Promise<void> {
     this.clearLocalState();
-    const [t, c] = await Promise.all([this.tickets.get(this.id), this.interview.conversation(this.id)]);
-    this.ticket.set(t);
-    this.messages.set(c.messages);
-    this.reopenReason.set(c.reopenReason ?? null);
-    this.hasRestartableChanges.set(!!c.hasRestartableChanges);
-    this.previous.set(c.previous ?? []);
-    await Promise.all([this.loadDraft(), this.loadSpecs(), this.refreshSubmission()]);
+    await this.loadPageState();
   }
   private clearLocalState(): void {
     this.draft.set('');
@@ -642,15 +644,9 @@ export class InterviewPageComponent {
 
   private async init(): Promise<void> {
     try {
-      const [t, c] = await Promise.all([this.tickets.get(this.id), this.interview.conversation(this.id)]);
-      this.ticket.set(t);
-      this.messages.set(c.messages);
-      this.reopenReason.set(c.reopenReason ?? null);
-      this.hasRestartableChanges.set(!!c.hasRestartableChanges);
-      this.previous.set(c.previous ?? []);
-      await Promise.all([this.loadDraft(), this.loadSpecs(), this.refreshSubmission()]);
-      if (this.sub()?.submissions.length && !t.permissions.canChat) this.tab.set(2);
-      if (c.running) await this.consume(() => this.interview.reconnect(this.id, null));
+      const { ticket, conv } = await this.loadPageState();
+      if (this.sub()?.submissions.length && !ticket.permissions.canChat) this.tab.set(2);
+      if (conv.running) await this.consume(() => this.interview.reconnect(this.id, null));
     } catch (e) {
       this.error.set(errorMessage(e, '無法載入 Interview。'));
     }

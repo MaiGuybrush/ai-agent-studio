@@ -247,9 +247,15 @@ public class WorkflowDraftService(StudioDb db, TimeProvider time)
     /// <summary>
     /// 檢查兩份草稿是否皆與基準語意相同且無人工修改標記（唯讀查詢，不更動 ChangeTracker）。
     /// 用於 Restart Interview 空白初始狀態防呆（#54）。
+    /// tool_specs 在 DB 中無順序欄位，視為以 id 為鍵的集合（忽略排列順序）；steps 維持順序敏感。
     /// </summary>
     public async Task<bool> MatchesBaselineAsync(string ticketId, JsonArray stepsBaseline, JsonArray toolSpecsBaseline, CancellationToken ct = default)
     {
+        static JsonArray NormalizeOrder(JsonArray items, string coll) =>
+            coll == WorkflowDraft.ToolSpecsDoc
+                ? new JsonArray(items.OfType<JsonObject>().OrderBy(s => s["id"]?.GetValue<string>(), StringComparer.Ordinal).Select(s => s.DeepClone()).ToArray())
+                : (JsonArray)items.DeepClone();
+
         var rows = await db.WorkflowDrafts.AsNoTracking().Where(x => x.TicketId == ticketId).ToListAsync(ct);
         foreach (var (coll, baseline) in new[] { (WorkflowDraft.StepsDoc, stepsBaseline), (WorkflowDraft.ToolSpecsDoc, toolSpecsBaseline) })
         {
@@ -260,8 +266,8 @@ public class WorkflowDraftService(StudioDb db, TimeProvider time)
                 continue;
             }
             if (Edits(d).Length > 0) return false;
-            var cur = Parse(d.DraftJson);
-            var target = new JsonObject { [coll] = baseline.DeepClone() };
+            var cur = new JsonObject { [coll] = NormalizeOrder(Items(Parse(d.DraftJson), coll), coll) };
+            var target = new JsonObject { [coll] = NormalizeOrder(baseline, coll) };
             if (Diff(target, cur, coll).Count > 0) return false;
         }
         return true;

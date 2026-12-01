@@ -841,7 +841,7 @@ describe('InterviewPageComponent', () => {
       fx.detectChanges();
       expect(root.querySelectorAll('.wf .step').length).toBe(1);
 
-      svc.restart.mockRejectedValueOnce({ status: 409, error: { detail: '目前已在本次訪談的初始狀態，無須重啟訪談。' } });
+      svc.restart.mockRejectedValueOnce({ status: 409, error: { error: 'nothing_to_restart', detail: '目前已在本次訪談的初始狀態，無須重啟訪談。' } });
 
       (root.querySelector('button.restart-interview') as HTMLButtonElement).click(); fx.detectChanges();
       (root.querySelector('button.restart-confirm') as HTMLButtonElement).click();
@@ -851,6 +851,27 @@ describe('InterviewPageComponent', () => {
       expect(root.querySelectorAll('.wf .step').length).toBe(0);
       expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(true);
       expect((root.querySelector('button.restart-interview') as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    it('shows error message for non-blank 409 conflict even when only local unsaved edits exist', async () => {
+      const { fx, root, svc, settle } = setup({
+        ticket: ticket(true),
+        conv: { running: false, origin: 'Initial', messages: [], hasRestartableChanges: false },
+      });
+      fx.detectChanges(); await settle();
+
+      (root.querySelector('button.add') as HTMLButtonElement).click();
+      fx.detectChanges();
+      expect(root.querySelectorAll('.wf .step').length).toBe(1);
+
+      svc.restart.mockRejectedValueOnce({ status: 409, error: { detail: '目前有進行中的回覆或重啟作業，請稍候再試。' } });
+
+      (root.querySelector('button.restart-interview') as HTMLButtonElement).click(); fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click();
+      await settle();
+
+      expect(root.querySelector('.error')?.textContent).toContain('目前有進行中的回覆或重啟作業，請稍候再試。');
+      expect(root.querySelectorAll('.wf .step').length).toBe(1);
     });
   });
 });

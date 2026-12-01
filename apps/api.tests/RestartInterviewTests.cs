@@ -7,6 +7,7 @@ using AiAgentStudio.Api.Tickets;
 using AiAgentStudio.Api.Vocabulary;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using static AiAgentStudio.Api.Tests.VocabularyServiceTests;
@@ -24,13 +25,32 @@ public class RestartInterviewTests : IDisposable
         public Task<ProposalIssue> CreateAsync(VocabularyProposal p, CancellationToken ct) => Task.FromResult(new ProposalIssue(1, "https://gitea.test/issues/1"));
     }
 
+    class ConcurrencyFaultInterceptor : SaveChangesInterceptor
+    {
+        public bool ThrowConcurrencyOnce { get; set; }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken ct = default)
+        {
+            if (ThrowConcurrencyOnce)
+            {
+                ThrowConcurrencyOnce = false;
+                throw new DbUpdateConcurrencyException("simulated concurrent draft update");
+            }
+            return base.SavingChangesAsync(eventData, result, ct);
+        }
+    }
+
     class Factory(string path) : InterviewFactory
     {
+        public readonly ConcurrencyFaultInterceptor Fault = new();
+
         protected override void ConfigureWebHost(IWebHostBuilder b)
         {
             base.ConfigureWebHost(b);
             b.ConfigureServices(s =>
             {
+                s.AddDbContext<StudioDb>(o => o.AddInterceptors(Fault));
                 s.RemoveAll<StudioConfigProvider>(); s.AddSingleton(new StudioConfigProvider(path, _ => "k"));
                 s.RemoveAll<IMcpTransportFactory>(); s.AddSingleton<IMcpTransportFactory>(new McpToolCatalogTests.FakeServers(new()
                 {
@@ -437,10 +457,14 @@ public class RestartInterviewTests : IDisposable
     {
         using var f = await Make();
 
-        // 1. 剛建單（無 Interview、草稿皆空、無人工修改標記）→ hasRestartableChanges=false，呼叫 restart 回 409
+        // 1. 剛建單（無 Interview、草稿皆空、無人工修改標記）→ hasRestartableChanges=false，呼叫 restart 回 409 並帶 error=nothing_to_restart
         var initialConv = await f.Conversation("CIM1");
         Assert.False(initialConv.GetProperty("hasRestartableChanges").GetBoolean());
-        Assert.Equal(HttpStatusCode.Conflict, (await Restart(f.As("CIM1"))).StatusCode);
+        var blankRes = await Restart(f.As("CIM1"));
+        Assert.Equal(HttpStatusCode.Conflict, blankRes.StatusCode);
+        var blankBody = await TicketFactory.Json(blankRes);
+        Assert.Equal("nothing_to_restart", blankBody.GetProperty("error").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(blankBody.GetProperty("detail").GetString()));
 
         using (var scope = f.Services.CreateScope())
         {
@@ -586,5 +610,76 @@ public class RestartInterviewTests : IDisposable
         await Sse.Read(await f.Send("CIM1", "只有對話沒有改草稿"));
         Assert.True((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
         Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Reopen_with_non_alphabetical_tool_specs_still_treats_initial_state_as_blank()
+    {
+        using var f = await Make();
+
+        // 1. 首次訪談以非字母序建立 tool_specs（ts_b 在 ts_a 之前）並送出
+        await Sse.Read(await f.Send("CIM1", "首次對話"));
+        await Agent(f).PutAsJsonAsync("/internal/tools/workflow-steps/s1", new { description = "步驟一", tool_spec = "ts_b" });
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts_b", Spec("規格 B"));
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts_a", Spec("規格 A"));
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsync("/api/tickets/T-1/submit", null)).StatusCode);
+
+        // 2. Reopen 後未做任何修改：即使草稿順序是 [ts_b, ts_a]，仍應判定為空白初始狀態
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsJsonAsync("/api/tickets/T-1/interview/reopen", new { reason = "補需求" })).StatusCode);
+        Assert.False((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+        Assert.Equal(HttpStatusCode.Conflict, (await Restart(f.As("CIM1"))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Restart_returns_409_on_draft_concurrency_conflict_and_releases_exclusive_lock()
+    {
+        using var f = await Make();
+        await Sse.Read(await f.Send("CIM1", "先聊一下"));
+
+        f.Fault.ThrowConcurrencyOnce = true;
+        var conflictRes = await Restart(f.As("CIM1"));
+        Assert.Equal(HttpStatusCode.Conflict, conflictRes.StatusCode);
+
+        // 衝突後獨占鎖必須已釋放，重試應成功
+        var okRes = await Restart(f.As("CIM1"));
+        Assert.Equal(HttpStatusCode.OK, okRes.StatusCode);
+    }
+
+    [Fact]
+    public async Task Restart_exclusive_lock_blocks_concurrent_restart_and_send_with_409()
+    {
+        using var f = await Make();
+        await Sse.Read(await f.Send("CIM1", "先聊一下"));
+
+        var runner = f.Services.GetRequiredService<InterviewRunner>();
+        Assert.True(runner.TryReserveExclusive("T-1"));
+        try
+        {
+            Assert.False(runner.TryReserveExclusive("T-1"));
+            Assert.Null(runner.Find("T-1"));
+            Assert.False((await f.Conversation("CIM1")).GetProperty("running").GetBoolean());
+            Assert.Equal(HttpStatusCode.Conflict, (await Restart(f.As("CIM1"))).StatusCode);
+            Assert.Equal(HttpStatusCode.Conflict, (await f.Send("CIM1", "併發送出")).StatusCode);
+        }
+        finally
+        {
+            runner.ReleaseExclusive("T-1");
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await Restart(f.As("CIM1"))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Get_interview_returns_hasRestartableChanges_false_when_ticket_is_not_interviewing()
+    {
+        using var f = await Make();
+        await Sse.Read(await f.Send("CIM1", "首次對話"));
+        await Agent(f).PutAsJsonAsync("/internal/tools/tool-specs/ts1", Spec());
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsync("/api/tickets/T-1/submit", null)).StatusCode);
+
+        Assert.False((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
+
+        Assert.Equal(HttpStatusCode.OK, (await f.As("CIM1").PostAsJsonAsync("/api/tickets/T-1/cancel", new { reason = "不需要了" })).StatusCode);
+        Assert.False((await f.Conversation("CIM1")).GetProperty("hasRestartableChanges").GetBoolean());
     }
 }
