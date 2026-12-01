@@ -24,6 +24,14 @@ _Avoid_: 管理員、維運
 CIM Engineer 與 agent 以 grill 方式逐題追問（Business User 不直接與 agent 對話，由 CIM Engineer 轉述），釐清一張 Requirement Ticket 的需求，直到產出 Workflow Definition 與 Tool Spec 的一次協作。
 _Avoid_: 問卷、chat
 
+**Reopen Interview**:
+在 Requirement Ticket 已送出後，因需求變更由負責的 CIM Engineer 附原因開啟的新一次 Interview；以最新送出快照與重開原因作為開場脈絡，並保留先前對話紀錄。
+_Avoid_: 重啟訪談、退回訪談
+
+**Restart Interview**:
+在 Requirement Ticket 處於訪談中（尚未送出本次成果）時，由負責的 CIM Engineer 放棄目前進行中的對話與草稿，回到本次訪談起點（首次訪談為建單初始狀態；Reopen 後為該次重開基準快照）重新開始的新一次 Interview，舊對話保留供查閱。
+_Avoid_: 重開訪談、清空對話、刪除訪談
+
 **Workflow Definition**:
 Business User 日常任務的步驟序列，含各步使用的工具、輸入輸出與需人工核准之處。
 _Avoid_: 流程圖、pipeline
