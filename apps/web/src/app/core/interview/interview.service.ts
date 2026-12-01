@@ -17,6 +17,8 @@ export interface Conversation {
   origin?: InterviewOrigin | null;
   /** 重開 Interview 產生的對話才有（spec 8.6）；previous 是舊對話，可唯讀查閱。 */
   reopenReason?: string | null;
+  /** 後端判定目前是否有可重啟的異動（有對話訊息、草稿偏離基準或有人工修改標記）；空白初始狀態為 false。 */
+  hasRestartableChanges?: boolean;
   previous?: { id: number; origin?: InterviewOrigin; reopenReason: string | null; createdAt: string }[];
 }
 

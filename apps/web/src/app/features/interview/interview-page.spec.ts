@@ -740,4 +740,117 @@ describe('InterviewPageComponent', () => {
       expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(true);
     });
   });
+
+  describe('restart interview blank state guard (#54)', () => {
+    it('disables restart button in initial blank state and enables it on unsaved or saved workflow draft edits', async () => {
+      const { fx, root, svc, settle } = setup({
+        ticket: ticket(true),
+        conv: { running: false, origin: 'Initial', messages: [], hasRestartableChanges: false },
+      });
+      fx.detectChanges(); await settle();
+
+      const btn = () => root.querySelector('button.restart-interview') as HTMLButtonElement;
+      expect(btn().disabled).toBe(true);
+
+      // 新增步驟（本地未儲存編輯）→ 立刻啟用
+      (root.querySelector('button.add') as HTMLButtonElement).click();
+      fx.detectChanges();
+      expect(btn().disabled).toBe(false);
+
+      // 存檔後（dirty=false，但後端回傳 humanEdits 非空）→ 維持啟用
+      svc.saveWorkflowDraft.mockResolvedValueOnce({
+        version: 1,
+        steps: [{ id: 's1', description: '' }],
+        humanEdits: ['steps.s1'],
+      });
+      (root.querySelector('button.save') as HTMLButtonElement).click();
+      await settle();
+      expect(btn().disabled).toBe(false);
+    });
+
+    it('disables restart button in post-reopen blank state even when baseline drafts are non-empty, and enables on tool spec edits', async () => {
+      const { fx, root, svc, draft, specs, settle } = setup({
+        ticket: ticket(true),
+        conv: {
+          running: false,
+          origin: 'Reopen',
+          reopenReason: '補新流程需求',
+          messages: [],
+          hasRestartableChanges: false,
+        },
+      });
+      draft.current = { version: 2, steps: [{ id: 's1', description: '基準步驟' }], humanEdits: [] };
+      specs.current = { version: 2, steps: [{ id: 'ts1', kind: 'New', purpose: '基準用途' }], humanEdits: [], missing: {} };
+      fx.detectChanges(); await settle();
+
+      const btn = () => root.querySelector('button.restart-interview') as HTMLButtonElement;
+      expect(btn().disabled).toBe(true);
+
+      // 切換到 Tool Spec 並做本地未儲存修改 → 啟用
+      (root.querySelectorAll('.col-right .tab')[1] as HTMLElement).click(); fx.detectChanges();
+      const purpose = root.querySelector('.specs .f-purpose') as HTMLTextAreaElement;
+      purpose.value = '修改後的用途'; purpose.dispatchEvent(new Event('input'));
+      fx.detectChanges();
+      expect(btn().disabled).toBe(false);
+
+      // 存檔後（specsDirty=false，humanEdits 非空）→ 維持啟用
+      svc.saveToolSpecDraft.mockResolvedValueOnce({
+        version: 3,
+        steps: [{ id: 'ts1', kind: 'New', purpose: '修改後的用途' }],
+        humanEdits: ['tool_specs.ts1.purpose'],
+        missing: {},
+      });
+      (root.querySelector('button.save-specs') as HTMLButtonElement).click();
+      await settle();
+      expect(btn().disabled).toBe(false);
+    });
+
+    it('enables restart button when server reports hasRestartableChanges=true, and disables it again after restart resets to blank', async () => {
+      const { fx, root, svc, conv, draft, specs, settle } = setup({
+        ticket: ticket(true),
+        conv: { running: false, origin: 'Initial', messages: [], hasRestartableChanges: true },
+      });
+      draft.current = { version: 1, steps: [{ id: 's1', description: 'agent 寫入的步驟' }], humanEdits: [] };
+      fx.detectChanges(); await settle();
+
+      const btn = () => root.querySelector('button.restart-interview') as HTMLButtonElement;
+      expect(btn().disabled).toBe(false);
+
+      svc.restart.mockImplementationOnce(async () => {
+        conv.current = { running: false, origin: 'Restart', messages: [], hasRestartableChanges: false };
+        draft.current = { version: 2, steps: [], humanEdits: [] };
+        specs.current = { version: 2, steps: [], humanEdits: [], missing: {} };
+        return { interviewId: 2, status: '訪談中' };
+      });
+
+      btn().click(); fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click();
+      await settle();
+
+      expect(btn().disabled).toBe(true);
+    });
+
+    it('gracefully resets local-only unsaved edits if backend returns 409 for blank server state', async () => {
+      const { fx, root, svc, settle } = setup({
+        ticket: ticket(true),
+        conv: { running: false, origin: 'Initial', messages: [], hasRestartableChanges: false },
+      });
+      fx.detectChanges(); await settle();
+
+      (root.querySelector('button.add') as HTMLButtonElement).click();
+      fx.detectChanges();
+      expect(root.querySelectorAll('.wf .step').length).toBe(1);
+
+      svc.restart.mockRejectedValueOnce({ status: 409, error: { detail: '目前已在本次訪談的初始狀態，無須重啟訪談。' } });
+
+      (root.querySelector('button.restart-interview') as HTMLButtonElement).click(); fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click();
+      await settle();
+
+      expect(root.querySelector('.error')).toBeNull();
+      expect(root.querySelectorAll('.wf .step').length).toBe(0);
+      expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(true);
+      expect((root.querySelector('button.restart-interview') as HTMLButtonElement).disabled).toBe(true);
+    });
+  });
 });

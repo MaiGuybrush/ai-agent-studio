@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 using AiAgentStudio.Api.Tickets;
 using Microsoft.EntityFrameworkCore;
@@ -241,5 +242,28 @@ public class WorkflowDraftService(StudioDb db, TimeProvider time)
             d.HumanEditsJson = "[]";
             if (changed) d.Version++;
         }
+    }
+
+    /// <summary>
+    /// 檢查兩份草稿是否皆與基準語意相同且無人工修改標記（唯讀查詢，不更動 ChangeTracker）。
+    /// 用於 Restart Interview 空白初始狀態防呆（#54）。
+    /// </summary>
+    public async Task<bool> MatchesBaselineAsync(string ticketId, JsonArray stepsBaseline, JsonArray toolSpecsBaseline, CancellationToken ct = default)
+    {
+        var rows = await db.WorkflowDrafts.AsNoTracking().Where(x => x.TicketId == ticketId).ToListAsync(ct);
+        foreach (var (coll, baseline) in new[] { (WorkflowDraft.StepsDoc, stepsBaseline), (WorkflowDraft.ToolSpecsDoc, toolSpecsBaseline) })
+        {
+            var d = rows.FirstOrDefault(x => x.Doc == coll);
+            if (d is null)
+            {
+                if (baseline.Count > 0) return false;
+                continue;
+            }
+            if (Edits(d).Length > 0) return false;
+            var cur = Parse(d.DraftJson);
+            var target = new JsonObject { [coll] = baseline.DeepClone() };
+            if (Diff(target, cur, coll).Count > 0) return false;
+        }
+        return true;
     }
 }

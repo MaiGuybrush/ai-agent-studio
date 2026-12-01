@@ -124,6 +124,8 @@ public class InterviewController(ICurrentUserService user, IdentityService ident
 
         var prev = await db.Interviews.AsNoTracking().Where(x => x.TicketId == ticketId).OrderByDescending(x => x.Id).FirstOrDefaultAsync(ct);
         var baseline = await ResolveRestartBaselineAsync(t, prev, ct);
+        if (!await HasRestartableChangesAsync(t, prev, baseline, ct))
+            return Problem("目前已在本次訪談的初始狀態，無須重啟訪談。", statusCode: 409);
         var now = time.GetUtcNow();
         var next = new Interview
         {
@@ -161,19 +163,29 @@ public class InterviewController(ICurrentUserService user, IdentityService ident
         return await identity.GetAsync(empNo, jwt, ct);
     }
 
+    async Task<bool> HasRestartableChangesAsync(RequirementTicket t, Interview? iv, RestartBaseline baseline, CancellationToken ct) =>
+        (iv is not null && HasMessages(iv.ConversationJson))
+        || !await drafts.MatchesBaselineAsync(t.Id, baseline.Steps, baseline.ToolSpecs, ct);
+
+    static bool HasMessages(string json) => JsonNode.Parse(json)!.AsArray().Count > 0;
+
     /// <summary>讀對話：任何 CIM Engineer（spec 3.3 canViewConversation）。</summary>
     [HttpGet]
     public async Task<IActionResult> Get(string ticketId, CancellationToken ct)
     {
         if (await WhoAsync(ct) is not { IsCimEngineer: true }) return Forbid();
-        if (!await db.Tickets.AnyAsync(x => x.Id == ticketId, ct)) return NotFound();
+        var t = await db.Tickets.AsNoTracking().FirstOrDefaultAsync(x => x.Id == ticketId, ct);
+        if (t is null) return NotFound();
         var iv = await db.Interviews.AsNoTracking().Where(x => x.TicketId == ticketId).OrderByDescending(x => x.Id).FirstOrDefaultAsync(ct);
         var previous = await db.Interviews.AsNoTracking().Where(x => x.TicketId == ticketId && (iv == null || x.Id != iv.Id)).OrderByDescending(x => x.Id)
             .Select(x => new { x.Id, x.Origin, x.ReopenReason, x.CreatedAt }).ToListAsync(ct);
+        var baseline = await ResolveRestartBaselineAsync(t, iv, ct);
+        var hasRestartableChanges = await HasRestartableChangesAsync(t, iv, baseline, ct);
         return Ok(new
         {
             running = runner.Find(ticketId) != null, messages = iv is null ? [] : Display(iv.ConversationJson),
-            interviewId = iv?.Id, origin = iv?.Origin, reopenReason = iv?.ReopenReason, openingContext = iv?.ReopenReason is null ? null : iv.OpeningContext, previous, // 舊對話連結（spec 8.6）
+            interviewId = iv?.Id, origin = iv?.Origin, reopenReason = iv?.ReopenReason, openingContext = iv?.ReopenReason is null ? null : iv.OpeningContext,
+            hasRestartableChanges, previous, // 舊對話連結（spec 8.6）
         });
     }
 
