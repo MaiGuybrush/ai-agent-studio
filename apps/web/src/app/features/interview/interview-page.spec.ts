@@ -9,7 +9,7 @@ const ticket = (canChat: boolean, o: Partial<Ticket> = {}): Ticket => ({
   id: 'T-1', description: '換線通知需求', cimEngineerEmpNo: 'E1', cimEngineerName: '王工',
   businessUserEmpNo: 'B1', businessUserName: '陳業', status: '訪談中', statusCode: 'Interviewing', cancelReason: null,
   createdAt: '2026-01-01T00:00:00Z',
-  permissions: { canCancel: canChat, canReopen: false, canReassign: true, canViewConversation: true, canChat, canSubmit: canChat, canReopenInterview: false },
+  permissions: { canCancel: canChat, canReopen: false, canReassign: true, canViewConversation: true, canChat, canSubmit: canChat, canReopenInterview: false, canRestartInterview: canChat },
   ...o,
 });
 
@@ -46,6 +46,7 @@ function setup(opts: { ticket: Ticket; conv?: Conversation }) {
     send: vi.fn(),
     reconnect: vi.fn(),
     cancel: vi.fn(() => Promise.resolve()),
+    restart: vi.fn(() => Promise.resolve({ interviewId: 2, status: '訪談中' })),
     workflowDraft: vi.fn(() => Promise.resolve(structuredClone(draft.current))),
     saveWorkflowDraft: vi.fn(),
     toolSpecDraft: vi.fn(() => Promise.resolve(structuredClone(specs.current))),
@@ -505,6 +506,372 @@ describe('InterviewPageComponent', () => {
       (row(root, 'ts1').querySelector('.implemented-send') as HTMLButtonElement).click(); await settle(); fx.detectChanges();
       expect(row(root, 'ts1').querySelector('.compliance-failures')!.textContent).toContain('型別不符');
       expect(row(root, 'ts1').querySelector('.compliance-warnings')!.textContent).toContain('別名');
+    });
+  });
+
+  describe('restart interview (#52)', () => {
+    it('shows the restart button only when canRestartInterview is true and disables it while running', async () => {
+      const ro = setup({ ticket: ticket(false) });
+      ro.fx.detectChanges(); await ro.settle();
+      expect(ro.root.querySelector('button.restart-interview')).toBeNull();
+      ro.fx.destroy();
+      TestBed.resetTestingModule();
+
+      const { fx, root, svc, settle, say } = setup({
+        ticket: ticket(true),
+        conv: { running: false, messages: [{ role: 'user', text: '先前的對話' }] },
+      });
+      fx.detectChanges(); await settle();
+      const btn = root.querySelector('button.restart-interview') as HTMLButtonElement;
+      expect(btn).not.toBeNull();
+      expect(btn.disabled).toBe(false);
+
+      const s = controlled();
+      svc.send.mockReturnValue(s.iterable);
+      await say('回覆中');
+      expect((root.querySelector('button.restart-interview') as HTMLButtonElement).disabled).toBe(true);
+
+      s.push('end');
+      await settle();
+      expect((root.querySelector('button.restart-interview') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    it('opens a confirmation dialog before restarting; cancel does nothing and confirm calls restart', async () => {
+      const { fx, root, svc, settle } = setup({
+        ticket: ticket(true),
+        conv: { running: false, messages: [{ role: 'user', text: '先前的對話' }] },
+      });
+      fx.detectChanges(); await settle();
+
+      (root.querySelector('button.restart-interview') as HTMLButtonElement).click();
+      fx.detectChanges();
+      const dialog = root.querySelector('.restart-dialog[role="dialog"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog!.textContent).toContain('歷史');
+      expect(dialog!.textContent).toContain('草稿');
+      expect(dialog!.textContent).toContain('未儲存');
+
+      // 取消不呼叫 API
+      (dialog!.querySelector('button.restart-cancel') as HTMLButtonElement).click();
+      fx.detectChanges();
+      expect(root.querySelector('.restart-dialog')).toBeNull();
+      expect(svc.restart).not.toHaveBeenCalled();
+
+      // 再次開啟並確認
+      (root.querySelector('button.restart-interview') as HTMLButtonElement).click();
+      fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click();
+      await settle();
+      expect(svc.restart).toHaveBeenCalledWith('T-1');
+      expect(root.querySelector('.restart-dialog')).toBeNull();
+    });
+
+    it('reloads empty conversation and drafts and clears local unsaved edits, chat draft, old preview, and errors', async () => {
+      const { fx, root, svc, conv, draft, specs, settle } = setup({
+        ticket: ticket(true),
+        conv: {
+          running: false,
+          origin: 'Initial',
+          messages: [{ role: 'user', text: '走偏的對話' }],
+          previous: [{ id: 1, origin: 'Initial', reopenReason: null, createdAt: '2026-01-01T00:00:00Z' }],
+        },
+      });
+      draft.current = { version: 2, steps: [{ id: 's1', description: '舊步驟' }], humanEdits: ['steps.s1.description'] };
+      specs.current = { version: 2, steps: [{ id: 'ts1', kind: 'New', purpose: '舊規格' }], humanEdits: ['tool_specs.ts1.purpose'], missing: {} };
+      fx.detectChanges(); await settle();
+
+      // 製造本地未儲存編輯、輸入框草稿、舊對話預覽與錯誤訊息
+      (root.querySelector('.old-link') as HTMLElement).click(); await settle();
+      expect(root.querySelector('.old-conversation')).not.toBeNull();
+
+      const ta = root.querySelector('textarea[name=message]') as HTMLTextAreaElement;
+      ta.value = '還沒送出的草稿'; ta.dispatchEvent(new Event('input'));
+      (root.querySelector('button.add') as HTMLButtonElement).click(); // dirty = true
+      fx.detectChanges();
+      expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(false);
+
+      // 切換到 Tool Spec 製造 specsDirty
+      (root.querySelectorAll('.col-right .tab')[1] as HTMLElement).click(); fx.detectChanges();
+      (root.querySelector('.specs .f-purpose') as HTMLTextAreaElement).value = '改壞的用途';
+      (root.querySelector('.specs .f-purpose') as HTMLTextAreaElement).dispatchEvent(new Event('input'));
+      fx.detectChanges();
+      expect((root.querySelector('button.save-specs') as HTMLButtonElement).disabled).toBe(false);
+
+      // 觸發一次錯誤提示
+      svc.oldConversation.mockRejectedValueOnce({ error: { detail: '載入失敗' } });
+      (root.querySelector('.old-link') as HTMLElement).click(); await settle();
+      expect(root.querySelector('.error')).not.toBeNull();
+
+      // 模擬後端 restart 後的新狀態
+      svc.restart.mockImplementationOnce(async () => {
+        conv.current = {
+          running: false,
+          origin: 'Restart',
+          messages: [],
+          previous: [{ id: 2, origin: 'Initial', reopenReason: null, createdAt: '2026-01-02T00:00:00Z' }],
+        };
+        draft.current = { version: 3, steps: [], humanEdits: [] };
+        specs.current = { version: 3, steps: [], humanEdits: [], missing: {} };
+        return { interviewId: 3, status: '訪談中' };
+      });
+
+      (root.querySelector('button.restart-interview') as HTMLButtonElement).click(); fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click(); await settle();
+
+      expect(bubbles(root)).toEqual([]);
+      expect((root.querySelector('textarea[name=message]') as HTMLTextAreaElement).value).toBe('');
+      expect(root.querySelector('.old-conversation')).toBeNull();
+      expect(root.querySelector('.error')).toBeNull();
+      expect(root.querySelectorAll('.specs .spec').length).toBe(0);
+      expect((root.querySelector('button.save-specs') as HTMLButtonElement).disabled).toBe(true);
+
+      // 切回 Workflow Definition tab 確認草稿已清空且 dirty = false
+      (root.querySelectorAll('.col-right .tab')[0] as HTMLElement).click(); fx.detectChanges();
+      expect(root.querySelectorAll('.wf .step').length).toBe(0);
+      expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    it('renders previous conversation origin labels for Initial, Reopen, and Restart', async () => {
+      const { fx, root, settle } = setup({
+        ticket: ticket(true),
+        conv: {
+          running: false,
+          origin: 'Restart',
+          messages: [],
+          previous: [
+            { id: 3, origin: 'Restart', reopenReason: '補需求', createdAt: '2026-01-03T00:00:00Z' },
+            { id: 2, origin: 'Reopen', reopenReason: '補需求', createdAt: '2026-01-02T00:00:00Z' },
+            { id: 1, origin: 'Initial', reopenReason: null, createdAt: '2026-01-01T00:00:00Z' },
+          ],
+        },
+      });
+      fx.detectChanges(); await settle();
+      const labels = Array.from(root.querySelectorAll('.old-link')).map((b) => b.textContent!.trim());
+      expect(labels).toEqual(['2026-01-03（重啟）', '2026-01-02（重開）', '2026-01-01（首次）']);
+    });
+  });
+
+  describe('restart interview after reopen (#53)', () => {
+    it('reloads restored workflow and tool spec baselines, keeps reopen reason, and clears local unsaved edits', async () => {
+      const { fx, root, svc, conv, draft, specs, settle } = setup({
+        ticket: ticket(true),
+        conv: {
+          running: false,
+          origin: 'Reopen',
+          reopenReason: '補新流程需求',
+          messages: [{ role: 'user', text: '重開後走偏的討論' }],
+          previous: [{ id: 1, origin: 'Initial', reopenReason: null, createdAt: '2026-01-01T00:00:00Z' }],
+        },
+      });
+      draft.current = {
+        version: 4,
+        steps: [{ id: 's1', description: '改壞的步驟' }, { id: 's3', description: '本次新增步驟' }],
+        humanEdits: ['steps.s1.description'],
+      };
+      specs.current = {
+        version: 4,
+        steps: [
+          { id: 'ts1', kind: 'New', purpose: '改壞的查工單' },
+          { id: 'ts3', kind: 'New', purpose: '未送出新增規格' },
+        ],
+        humanEdits: ['tool_specs.ts1.purpose'],
+        missing: {},
+      };
+      fx.detectChanges(); await settle();
+
+      // 製造本地未儲存編輯（Workflow Definition 與 Tool Spec）
+      (root.querySelector('button.add') as HTMLButtonElement).click();
+      fx.detectChanges();
+      expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(false);
+
+      (root.querySelectorAll('.col-right .tab')[1] as HTMLElement).click(); fx.detectChanges();
+      const purpose = root.querySelector('.specs .f-purpose') as HTMLTextAreaElement;
+      purpose.value = '本地尚未存檔的修改'; purpose.dispatchEvent(new Event('input'));
+      fx.detectChanges();
+      expect((root.querySelector('button.save-specs') as HTMLButtonElement).disabled).toBe(false);
+
+      // 模擬後端 Reopen 後重啟：還原最新送出快照基準，並保留重開原因
+      svc.restart.mockImplementationOnce(async () => {
+        conv.current = {
+          running: false,
+          origin: 'Restart',
+          reopenReason: '補新流程需求',
+          messages: [],
+          previous: [
+            { id: 2, origin: 'Reopen', reopenReason: '補新流程需求', createdAt: '2026-01-02T00:00:00Z' },
+            { id: 1, origin: 'Initial', reopenReason: null, createdAt: '2026-01-01T00:00:00Z' },
+          ],
+        };
+        draft.current = {
+          version: 5,
+          steps: [{ id: 's1', description: '步驟一：查工單' }, { id: 's2', description: '步驟二：查設備' }],
+          humanEdits: [],
+        };
+        specs.current = {
+          version: 5,
+          steps: [
+            { id: 'ts1', kind: 'New', purpose: '查工單' },
+            { id: 'ts2', kind: 'New', purpose: '查設備' },
+          ],
+          humanEdits: [],
+          missing: {},
+        };
+        return { interviewId: 3, status: '訪談中' };
+      });
+
+      (root.querySelector('button.restart-interview') as HTMLButtonElement).click(); fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click(); await settle();
+
+      // 對話清空、重開原因保留、舊對話清單含（重開）與（首次）
+      expect(bubbles(root)).toEqual([]);
+      expect(root.textContent).toContain('補新流程需求');
+      const labels = Array.from(root.querySelectorAll('.old-link')).map((b) => b.textContent!.trim());
+      expect(labels).toEqual(['2026-01-02（重開）', '2026-01-01（首次）']);
+
+      // Tool Spec 草稿已還原基準（ts1、ts2，移除 ts3）且 specsDirty 已清除
+      const specPurposes = Array.from(root.querySelectorAll('.specs .f-purpose')).map((el) => (el as HTMLTextAreaElement).value);
+      expect(specPurposes).toEqual(['查工單', '查設備']);
+      expect((root.querySelector('button.save-specs') as HTMLButtonElement).disabled).toBe(true);
+
+      // 切回 Workflow Definition tab 確認草稿已還原基準（s1、s2）且 dirty 已清除
+      (root.querySelectorAll('.col-right .tab')[0] as HTMLElement).click(); fx.detectChanges();
+      const stepDescs = Array.from(root.querySelectorAll('.wf .step textarea')).map((el) => (el as HTMLTextAreaElement).value);
+      expect(stepDescs).toEqual(['步驟一：查工單', '步驟二：查設備']);
+      expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(true);
+    });
+  });
+
+  describe('restart interview blank state guard (#54)', () => {
+    it('disables restart button in initial blank state and enables it on unsaved or saved workflow draft edits', async () => {
+      const { fx, root, svc, settle } = setup({
+        ticket: ticket(true),
+        conv: { running: false, origin: 'Initial', messages: [], hasRestartableChanges: false },
+      });
+      fx.detectChanges(); await settle();
+
+      const btn = () => root.querySelector('button.restart-interview') as HTMLButtonElement;
+      expect(btn().disabled).toBe(true);
+
+      // 新增步驟（本地未儲存編輯）→ 立刻啟用
+      (root.querySelector('button.add') as HTMLButtonElement).click();
+      fx.detectChanges();
+      expect(btn().disabled).toBe(false);
+
+      // 存檔後（dirty=false，但後端回傳 humanEdits 非空）→ 維持啟用
+      svc.saveWorkflowDraft.mockResolvedValueOnce({
+        version: 1,
+        steps: [{ id: 's1', description: '' }],
+        humanEdits: ['steps.s1'],
+      });
+      (root.querySelector('button.save') as HTMLButtonElement).click();
+      await settle();
+      expect(btn().disabled).toBe(false);
+    });
+
+    it('disables restart button in post-reopen blank state even when baseline drafts are non-empty, and enables on tool spec edits', async () => {
+      const { fx, root, svc, draft, specs, settle } = setup({
+        ticket: ticket(true),
+        conv: {
+          running: false,
+          origin: 'Reopen',
+          reopenReason: '補新流程需求',
+          messages: [],
+          hasRestartableChanges: false,
+        },
+      });
+      draft.current = { version: 2, steps: [{ id: 's1', description: '基準步驟' }], humanEdits: [] };
+      specs.current = { version: 2, steps: [{ id: 'ts1', kind: 'New', purpose: '基準用途' }], humanEdits: [], missing: {} };
+      fx.detectChanges(); await settle();
+
+      const btn = () => root.querySelector('button.restart-interview') as HTMLButtonElement;
+      expect(btn().disabled).toBe(true);
+
+      // 切換到 Tool Spec 並做本地未儲存修改 → 啟用
+      (root.querySelectorAll('.col-right .tab')[1] as HTMLElement).click(); fx.detectChanges();
+      const purpose = root.querySelector('.specs .f-purpose') as HTMLTextAreaElement;
+      purpose.value = '修改後的用途'; purpose.dispatchEvent(new Event('input'));
+      fx.detectChanges();
+      expect(btn().disabled).toBe(false);
+
+      // 存檔後（specsDirty=false，humanEdits 非空）→ 維持啟用
+      svc.saveToolSpecDraft.mockResolvedValueOnce({
+        version: 3,
+        steps: [{ id: 'ts1', kind: 'New', purpose: '修改後的用途' }],
+        humanEdits: ['tool_specs.ts1.purpose'],
+        missing: {},
+      });
+      (root.querySelector('button.save-specs') as HTMLButtonElement).click();
+      await settle();
+      expect(btn().disabled).toBe(false);
+    });
+
+    it('enables restart button when server reports hasRestartableChanges=true, and disables it again after restart resets to blank', async () => {
+      const { fx, root, svc, conv, draft, specs, settle } = setup({
+        ticket: ticket(true),
+        conv: { running: false, origin: 'Initial', messages: [], hasRestartableChanges: true },
+      });
+      draft.current = { version: 1, steps: [{ id: 's1', description: 'agent 寫入的步驟' }], humanEdits: [] };
+      fx.detectChanges(); await settle();
+
+      const btn = () => root.querySelector('button.restart-interview') as HTMLButtonElement;
+      expect(btn().disabled).toBe(false);
+
+      svc.restart.mockImplementationOnce(async () => {
+        conv.current = { running: false, origin: 'Restart', messages: [], hasRestartableChanges: false };
+        draft.current = { version: 2, steps: [], humanEdits: [] };
+        specs.current = { version: 2, steps: [], humanEdits: [], missing: {} };
+        return { interviewId: 2, status: '訪談中' };
+      });
+
+      btn().click(); fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click();
+      await settle();
+
+      expect(btn().disabled).toBe(true);
+    });
+
+    it('gracefully resets local-only unsaved edits if backend returns 409 for blank server state', async () => {
+      const { fx, root, svc, settle } = setup({
+        ticket: ticket(true),
+        conv: { running: false, origin: 'Initial', messages: [], hasRestartableChanges: false },
+      });
+      fx.detectChanges(); await settle();
+
+      (root.querySelector('button.add') as HTMLButtonElement).click();
+      fx.detectChanges();
+      expect(root.querySelectorAll('.wf .step').length).toBe(1);
+
+      svc.restart.mockRejectedValueOnce({ status: 409, error: { error: 'nothing_to_restart', detail: '目前已在本次訪談的初始狀態，無須重啟訪談。' } });
+
+      (root.querySelector('button.restart-interview') as HTMLButtonElement).click(); fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click();
+      await settle();
+
+      expect(root.querySelector('.error')).toBeNull();
+      expect(root.querySelectorAll('.wf .step').length).toBe(0);
+      expect((root.querySelector('button.save') as HTMLButtonElement).disabled).toBe(true);
+      expect((root.querySelector('button.restart-interview') as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    it('shows error message for non-blank 409 conflict even when only local unsaved edits exist', async () => {
+      const { fx, root, svc, settle } = setup({
+        ticket: ticket(true),
+        conv: { running: false, origin: 'Initial', messages: [], hasRestartableChanges: false },
+      });
+      fx.detectChanges(); await settle();
+
+      (root.querySelector('button.add') as HTMLButtonElement).click();
+      fx.detectChanges();
+      expect(root.querySelectorAll('.wf .step').length).toBe(1);
+
+      svc.restart.mockRejectedValueOnce({ status: 409, error: { detail: '目前有進行中的回覆或重啟作業，請稍候再試。' } });
+
+      (root.querySelector('button.restart-interview') as HTMLButtonElement).click(); fx.detectChanges();
+      (root.querySelector('button.restart-confirm') as HTMLButtonElement).click();
+      await settle();
+
+      expect(root.querySelector('.error')?.textContent).toContain('目前有進行中的回覆或重啟作業，請稍候再試。');
+      expect(root.querySelectorAll('.wf .step').length).toBe(1);
     });
   });
 });

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 using AiAgentStudio.Api.Tickets;
 using Microsoft.EntityFrameworkCore;
@@ -223,5 +224,52 @@ public class WorkflowDraftService(StudioDb db, TimeProvider time)
     {
         foreach (var d in await db.WorkflowDrafts.Where(x => x.TicketId == ticketId).ToListAsync()) d.HumanEditsJson = "[]";
         await db.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Restart Interview 重置兩份草稿為指定基準：同步 DraftJson 與 SeenJson、清空 HumanEditsJson，
+    /// 並在內容或人工標記有異動時遞增 Version（以樂觀鎖阻擋舊分頁誤存）。不呼叫 SaveChanges，由呼叫端同交易提交。
+    /// </summary>
+    public async Task ResetAsync(string ticketId, JsonArray stepsBaseline, JsonArray toolSpecsBaseline)
+    {
+        foreach (var (coll, baseline) in new[] { (WorkflowDraft.StepsDoc, stepsBaseline), (WorkflowDraft.ToolSpecsDoc, toolSpecsBaseline) })
+        {
+            var d = await Load(ticketId, coll);
+            var target = new JsonObject { [coll] = baseline.DeepClone() }.ToJsonString(J);
+            var changed = d.DraftJson != target || d.SeenJson != target || d.HumanEditsJson != "[]";
+            d.DraftJson = target;
+            d.SeenJson = target;
+            d.HumanEditsJson = "[]";
+            if (changed) d.Version++;
+        }
+    }
+
+    /// <summary>
+    /// 檢查兩份草稿是否皆與基準語意相同且無人工修改標記（唯讀查詢，不更動 ChangeTracker）。
+    /// 用於 Restart Interview 空白初始狀態防呆（#54）。
+    /// tool_specs 在 DB 中無順序欄位，視為以 id 為鍵的集合（忽略排列順序）；steps 維持順序敏感。
+    /// </summary>
+    public async Task<bool> MatchesBaselineAsync(string ticketId, JsonArray stepsBaseline, JsonArray toolSpecsBaseline, CancellationToken ct = default)
+    {
+        static JsonArray NormalizeOrder(JsonArray items, string coll) =>
+            coll == WorkflowDraft.ToolSpecsDoc
+                ? new JsonArray(items.OfType<JsonObject>().OrderBy(s => s["id"]?.GetValue<string>(), StringComparer.Ordinal).Select(s => s.DeepClone()).ToArray())
+                : (JsonArray)items.DeepClone();
+
+        var rows = await db.WorkflowDrafts.AsNoTracking().Where(x => x.TicketId == ticketId).ToListAsync(ct);
+        foreach (var (coll, baseline) in new[] { (WorkflowDraft.StepsDoc, stepsBaseline), (WorkflowDraft.ToolSpecsDoc, toolSpecsBaseline) })
+        {
+            var d = rows.FirstOrDefault(x => x.Doc == coll);
+            if (d is null)
+            {
+                if (baseline.Count > 0) return false;
+                continue;
+            }
+            if (Edits(d).Length > 0) return false;
+            var cur = new JsonObject { [coll] = NormalizeOrder(Items(Parse(d.DraftJson), coll), coll) };
+            var target = new JsonObject { [coll] = NormalizeOrder(baseline, coll) };
+            if (Diff(target, cur, coll).Count > 0) return false;
+        }
+        return true;
     }
 }

@@ -87,6 +87,12 @@ namespace AiAgentStudio.Api.Tickets.Migrations
                     b.Property<string>("OpeningContext")
                         .HasColumnType("text");
 
+                    b.Property<string>("Origin")
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("Initial");
+
                     b.Property<string>("ReopenReason")
                         .HasColumnType("text");
 

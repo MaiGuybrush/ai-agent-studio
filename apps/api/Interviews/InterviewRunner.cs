@@ -60,21 +60,27 @@ public sealed class ActiveRun(string runId, string ticketId, string empNo)
 
 public sealed class InterviewRunner(IServiceScopeFactory scopes, IAgentClient agent, RunTokenService tokens, TimeProvider time, IConfiguration cfg, ILogger<InterviewRunner> log)
 {
-    readonly ConcurrentDictionary<string, ActiveRun> active = new(); // key = ticketId：同一個 Interview 同時只能有一個 run
+    static readonly object ExclusiveLock = new();
+    readonly ConcurrentDictionary<string, object> active = new(); // key = ticketId：ActiveRun 或重啟訪談的獨占鎖
 
-    public ActiveRun? Find(string ticketId) => active.GetValueOrDefault(ticketId);
+    public ActiveRun? Find(string ticketId) => active.GetValueOrDefault(ticketId) as ActiveRun;
 
-    /// <summary>占住這張單的 run 名額；已有 run 時回 null。</summary>
+    /// <summary>占住這張單的 run 名額；已有 run 或正在重啟時回 null。</summary>
     public ActiveRun? TryReserve(string ticketId, string empNo)
     {
         var run = new ActiveRun(Guid.NewGuid().ToString("N"), ticketId, empNo);
         return active.TryAdd(ticketId, run) ? run : null;
     }
 
+    /// <summary>取得單一需求單的獨占鎖（供 Restart 使用）；若已有進行中的 run 或另一個重啟作業則回 false。</summary>
+    public bool TryReserveExclusive(string ticketId) => active.TryAdd(ticketId, ExclusiveLock);
+
     /// <summary>呼叫端必須已寫入使用者訊息並把 interview.IsRunning 設為 true。</summary>
     public void Launch(ActiveRun run, long interviewId) => _ = Task.Run(() => Execute(run, interviewId));
 
     public void Release(string ticketId) => active.TryRemove(ticketId, out _);
+
+    public void ReleaseExclusive(string ticketId) => active.TryRemove(new KeyValuePair<string, object>(ticketId, ExclusiveLock));
 
     public async Task CancelAsync(ActiveRun run)
     {
